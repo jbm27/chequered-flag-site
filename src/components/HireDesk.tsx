@@ -13,6 +13,7 @@ import DeskAllocate from "./DeskAllocate";
 import { clashesFor } from "./DeskPlateChoice";
 import DeskReviews, { AskForReview } from "./DeskReviews";
 import DeskDiscountCodes from "./DeskDiscountCodes";
+import { useCalendarScroll } from "./useCalendarScroll";
 import { bookingCodes, duplicateCodes, looksLikeMpesaCode, normaliseCode } from "../lib/payments";
 import DeskCustomers, { type LicenceOnFileRow } from "./DeskCustomers";
 import DeskPerformance from "./DeskPerformance";
@@ -254,6 +255,9 @@ export default function HireDesk() {
   const [detailOpen, setDetailOpen] = useState(true);
   const [offset, setOffset] = useState(0);
   const [availOffset, setAvailOffset] = useState(0);
+  // Drag, or use the mouse wheel over the dates, to move through the calendars (useCalendarScroll).
+  const calScroll = useCalendarScroll((days) => setOffset((v) => v + days), WIN);
+  const availScroll = useCalendarScroll((days) => setAvailOffset((v) => v + days), WIN);
   const [before, setBefore] = useState(1);
   const [after, setAfter] = useState(1);
   const [type, setType] = useState<(typeof TYPES)[number]["id"]>("all");
@@ -1052,7 +1056,8 @@ export default function HireDesk() {
                 {canUseCalendarLink(signedIn) && <DeskCalendarLink />}
               </div>
               <p className="mt-1 max-w-[760px] text-sm text-[#595959]">
-                Four weeks at a time. Use Earlier and Later to see past and future bookings. Vehicles with nothing booked in
+                Four weeks at a time. Use Earlier and Later, drag the calendar sideways, or scroll the mouse wheel over the
+                dates, to see past and future bookings. Vehicles with nothing booked in
                 the period shown are hidden until you choose to show them. Select a booking to see its details.
               </p>
             </div>
@@ -1155,8 +1160,13 @@ export default function HireDesk() {
                 </p>
               )}
               <div className="overflow-x-auto">
-                <div className="min-w-[980px] overflow-hidden rounded-lg border border-[#dadce0]">
-                  <div className="grid border-b border-[#dadce0] bg-white" style={{ gridTemplateColumns: "200px minmax(0, 1fr)" }}>
+                <div ref={calScroll.gridRef} className="min-w-[980px] cursor-grab overflow-hidden rounded-lg border border-[#dadce0]">
+                  <div
+                    ref={calScroll.headerRef}
+                    title="Scroll the mouse wheel here, or drag the calendar, to move through the days"
+                    className="grid border-b border-[#dadce0] bg-white"
+                    style={{ gridTemplateColumns: "200px minmax(0, 1fr)" }}
+                  >
                     <div className="self-end px-2.5 pb-2 text-[13px] font-bold">Vehicle</div>
                     <div className="grid" style={{ gridTemplateColumns: "repeat(" + WIN + ", minmax(0, 1fr))" }}>
                       {calDays.map((day) => (
@@ -1289,7 +1299,8 @@ export default function HireDesk() {
               <div className="mt-6">
                 <h3 className="text-lg font-bold">Availability by model</h3>
                 <p className="mb-3 mt-1 max-w-[760px] text-sm text-[#595959]">
-                  How many of each model are free on each day. Use Earlier, Later or Go to date to check any dates, for
+                  How many of each model are free on each day. Use Earlier, Later, Go to date, drag sideways or scroll the
+                  mouse wheel over the dates to check any dates, for
                   example while a customer is on the phone. Held and paid hires count as booked; quotes and prep or
                   cleaning days do not. Customers do not see this on the website.
                 </p>
@@ -1329,8 +1340,13 @@ export default function HireDesk() {
                   <Legend bg="#dadce0" h={16} label="None free" />
                 </div>
                 <div className="overflow-x-auto">
-                  <div className="min-w-[980px] overflow-hidden rounded-lg border border-[#dadce0]">
-                    <div className="grid border-b border-[#dadce0] bg-white" style={{ gridTemplateColumns: "200px minmax(0, 1fr)" }}>
+                  <div ref={availScroll.gridRef} className="min-w-[980px] cursor-grab overflow-hidden rounded-lg border border-[#dadce0]">
+                    <div
+                      ref={availScroll.headerRef}
+                      title="Scroll the mouse wheel here, or drag, to move through the days"
+                      className="grid border-b border-[#dadce0] bg-white"
+                      style={{ gridTemplateColumns: "200px minmax(0, 1fr)" }}
+                    >
                       <div className="self-end px-2.5 pb-2 text-[13px] font-bold">Model</div>
                       <div className="grid" style={{ gridTemplateColumns: "repeat(" + WIN + ", minmax(0, 1fr))" }}>
                         {availDays.map((day) => (

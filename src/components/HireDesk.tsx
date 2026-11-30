@@ -5,6 +5,7 @@ import { addDays, balanceOf, dayNumber, exclusiveEnd, formatDay, ksh, todayNairo
 import DeskAddBooking from "./DeskAddBooking";
 import DeskEditBooking from "./DeskEditBooking";
 import DeskVehicleEdit from "./DeskVehicleEdit";
+import DeskVehicleJobs from "./DeskVehicleJobs";
 import DeskMatchPayment from "./DeskMatchPayment";
 import DeskBell from "./DeskBell";
 import DeskCalendarLink from "./DeskCalendarLink";
@@ -2089,7 +2090,8 @@ export default function HireDesk() {
           <p className="mb-3.5 mt-1 max-w-[760px] text-sm text-[#595959]">
             Make, plate, year, odometer, rates and condition notes for each vehicle, with what it is doing now. Open a
             vehicle and press Edit record to update it. When a vehicle comes back from a hire it is flagged until its record
-            is updated.
+            is updated. Past jobs lists every hire it has been out on, with fuel and mileage out and in, and notes; a
+            mileage-in reading higher than the odometer updates the odometer.
           </p>
           {open.vehicles && (
             <>
@@ -2262,6 +2264,19 @@ export default function HireDesk() {
                               {back ? "Update record" : "Edit record"}
                             </button>
                           </div>
+                          <DeskVehicleJobs
+                            vehicleId={vehicle.id}
+                            plate={vehicle.plate}
+                            onSaved={async (text, odometerChanged) => {
+                              setNotice(text);
+                              if (odometerChanged) await loadBookings();
+                            }}
+                            onOpenBooking={(bookingId) => {
+                              if (!bookings.some((b) => b.id === bookingId)) return false;
+                              pick(bookingId);
+                              return true;
+                            }}
+                          />
                         </div>
                       )}
                     </div>

@@ -14,6 +14,7 @@ import {
   type StoredDocuments,
 } from "./documents";
 import { VEHICLE_RECORDS } from "./vehicleRecords";
+import { FUEL_LEVELS, type VehicleJob } from "./vehicleJobs";
 import type { CalendarBooking } from "./ics";
 import { canUseCalendarLink } from "./access";
 import {
@@ -248,6 +249,21 @@ async function setup() {
       updated_at timestamptz NOT NULL DEFAULT now(),
       updated_by text NOT NULL DEFAULT ''
     );
+    -- Past jobs on a vehicle (Vehicle records → Past jobs): fuel and odometer out and in, and notes, for each hire
+    -- the vehicle went out on. One row per booking and vehicle (a booking moved to another plate keeps its log).
+    CREATE TABLE IF NOT EXISTS vehicle_job_logs (
+      booking_id uuid NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+      vehicle_id text NOT NULL REFERENCES vehicles(id),
+      fuel_out text NOT NULL DEFAULT '',
+      fuel_in text NOT NULL DEFAULT '',
+      km_out integer,
+      km_in integer,
+      notes text NOT NULL DEFAULT '',
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      updated_by text NOT NULL DEFAULT '',
+      PRIMARY KEY (booking_id, vehicle_id)
+    );
+    CREATE INDEX IF NOT EXISTS vehicle_job_logs_vehicle_idx ON vehicle_job_logs (vehicle_id);
   `);
 
   for (const vehicle of FLEET) {
@@ -2112,6 +2128,122 @@ export async function updateVehicleRecord(id: string, raw: { year?: unknown; km?
     [id, year, km, notes, updatedBy.slice(0, 60)],
   );
   return { ok: true };
+}
+
+// ---------- Past jobs on a vehicle ----------
+
+// Every hire the vehicle has been out on (held or paid, collected by today), newest first, with its log.
+// Also lists jobs logged on this vehicle whose booking was later moved to another plate.
+export async function listVehicleJobs(vehicleId: string): Promise<VehicleJob[]> {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!FLEET.some((vehicle) => vehicle.id === vehicleId)) throw staffError("That vehicle was not found.", 404);
+  const today = todayNairobi();
+  const result = await db.query<{
+    id: string; reference: string; status: string; customer_name: string; pickup_on: string; pickup_time: string;
+    return_on: string; return_time: string; days: number; vehicle_id: string | null;
+    fuel_out: string | null; fuel_in: string | null; km_out: number | null; km_in: number | null; notes: string | null;
+    updated_at: Date | null; updated_by: string | null;
+  }>(
+    `SELECT b.id::text, b.reference, b.status, b.customer_name, b.pickup_on::text, b.pickup_time, b.return_on::text,
+            b.return_time, b.days, b.vehicle_id, l.fuel_out, l.fuel_in, l.km_out, l.km_in, l.notes, l.updated_at, l.updated_by
+     FROM bookings b
+     LEFT JOIN vehicle_job_logs l ON l.booking_id = b.id AND l.vehicle_id = $1
+     WHERE (b.vehicle_id = $1 AND b.status IN ('pending', 'confirmed') AND b.pickup_on <= $2::date)
+        OR l.booking_id IS NOT NULL
+     ORDER BY b.pickup_on DESC, b.pickup_time DESC
+     LIMIT 500`,
+    [vehicleId, today],
+  );
+  return result.rows.map((row) => ({
+    bookingId: row.id,
+    reference: row.reference,
+    status: row.status,
+    customerName: row.customer_name,
+    pickup: row.pickup_on,
+    pickTime: row.pickup_time,
+    returnOn: row.return_on,
+    retTime: row.return_time,
+    days: Number(row.days),
+    onHireNow: row.vehicle_id === vehicleId && row.pickup_on <= today && row.return_on >= today && row.status !== "cancelled",
+    movedAway: row.vehicle_id !== vehicleId,
+    fuelOut: row.fuel_out || "",
+    fuelIn: row.fuel_in || "",
+    kmOut: row.km_out === null ? null : Number(row.km_out),
+    kmIn: row.km_in === null ? null : Number(row.km_in),
+    notes: row.notes || "",
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : "",
+    updatedBy: row.updated_by || "",
+  }));
+}
+
+// Staff enter or correct a job's fuel and odometer readings and notes. A mileage-in reading higher than the
+// vehicle's odometer updates the odometer (and counts as the record being updated after the hire).
+export async function saveVehicleJob(
+  raw: { bookingId?: unknown; vehicleId?: unknown; fuelOut?: unknown; fuelIn?: unknown; kmOut?: unknown; kmIn?: unknown; notes?: unknown },
+  by: string,
+) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const vehicleId = String(raw.vehicleId ?? "");
+  const bookingId = String(raw.bookingId ?? "");
+  if (!FLEET.some((vehicle) => vehicle.id === vehicleId)) throw staffError("That vehicle was not found.", 404);
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That job was not found.", 404);
+  const fuel = (value: unknown, what: string) => {
+    const text = String(value ?? "").trim();
+    if (text && !(FUEL_LEVELS as readonly string[]).includes(text)) throw staffError("Choose the fuel " + what + " from the list.", 400);
+    return text;
+  };
+  const km = (value: unknown, what: string) => {
+    const text = String(value ?? "").trim().replace(/[,\s]/g, "");
+    if (!text) return null;
+    if (!/^\d+$/.test(text) || Number(text) > 3_000_000) throw staffError("Enter the mileage " + what + " in whole kilometres, or leave it blank.", 400);
+    return Number(text);
+  };
+  const fuelOut = fuel(raw.fuelOut, "out");
+  const fuelIn = fuel(raw.fuelIn, "in");
+  const kmOut = km(raw.kmOut, "out");
+  const kmIn = km(raw.kmIn, "in");
+  if (kmOut !== null && kmIn !== null && kmIn < kmOut) throw staffError("The mileage in can't be lower than the mileage out.", 400);
+  const notes = String(raw.notes ?? "").replace(/\r/g, "").trim().slice(0, 2000);
+  const booking = await db.query<{ reference: string; vehicle_id: string | null; logged: boolean; old_km: number | null }>(
+    `SELECT reference, vehicle_id,
+            EXISTS (SELECT 1 FROM vehicle_job_logs l WHERE l.booking_id = b.id AND l.vehicle_id = $2) AS logged,
+            (SELECT GREATEST(l.km_in, l.km_out) FROM vehicle_job_logs l WHERE l.booking_id = b.id AND l.vehicle_id = $2) AS old_km
+     FROM bookings b WHERE b.id = $1`,
+    [bookingId, vehicleId],
+  );
+  const row = booking.rows[0];
+  if (!row || (row.vehicle_id !== vehicleId && !row.logged)) throw staffError("That job was not found on this vehicle.", 404);
+  const who = by.slice(0, 60);
+  await db.query(
+    `INSERT INTO vehicle_job_logs (booking_id, vehicle_id, fuel_out, fuel_in, km_out, km_in, notes, updated_at, updated_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, now(), $8)
+     ON CONFLICT (booking_id, vehicle_id) DO UPDATE SET
+       fuel_out = EXCLUDED.fuel_out, fuel_in = EXCLUDED.fuel_in, km_out = EXCLUDED.km_out, km_in = EXCLUDED.km_in,
+       notes = EXCLUDED.notes, updated_at = now(), updated_by = EXCLUDED.updated_by`,
+    [bookingId, vehicleId, fuelOut, fuelIn, kmOut, kmIn, notes, who],
+  );
+  // The odometer follows the highest reading. If this job set the odometer and its reading is now corrected
+  // (a typing mistake), the odometer is corrected with it.
+  let odometer = false;
+  const newest = Math.max(kmIn ?? -1, kmOut ?? -1);
+  if (newest >= 0) {
+    const fromThisJob = "% (job " + row.reference + ")";
+    const updated = await db.query(
+      `INSERT INTO vehicle_records (vehicle_id, odometer_km, updated_at, updated_by)
+       VALUES ($1, $2, now(), $3)
+       ON CONFLICT (vehicle_id) DO UPDATE SET odometer_km = EXCLUDED.odometer_km, updated_at = now(), updated_by = EXCLUDED.updated_by
+       WHERE vehicle_records.odometer_km IS NULL
+          OR vehicle_records.odometer_km < EXCLUDED.odometer_km
+          OR (vehicle_records.odometer_km = $4 AND vehicle_records.updated_by LIKE $5 AND vehicle_records.odometer_km <> EXCLUDED.odometer_km)`,
+      [vehicleId, newest, who + " (job " + row.reference + ")", row.old_km, fromThisJob],
+    );
+    odometer = (updated.rowCount || 0) > 0;
+  }
+  return { ok: true, reference: row.reference, odometer: odometer ? newest : null };
 }
 
 // Staff only: the licence photos, drivers and signature saved with a booking.

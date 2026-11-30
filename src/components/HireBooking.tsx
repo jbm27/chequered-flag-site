@@ -345,8 +345,8 @@ export default function HireBooking({ modelCount = 9 }: { modelCount?: number })
       reference: "",
       hirer: { name: name.trim(), email: email.trim(), phone: phone.trim() },
       verification: usingOnFile
-        ? "Licence photo on file from an earlier booking; ⟦licence and a valid ID or passport to be presented at handover⟧⟪checked at handover⟫"
-        : "Licence photo uploaded for each driver; ⟦licence and a valid ID or passport to be presented at handover⟧⟪checked at handover⟫",
+        ? "Licence photo on file from an earlier booking; licence and a valid ID or passport to be presented at handover"
+        : "Licence photo uploaded for each driver; licence and a valid ID or passport to be presented at handover",
       drivers: [name.trim(), ...extraDrivers.map((driver) => driver.name.trim())],
       vehicle: selected ? selected.name : "",
       collect: collectWhere + ", " + when(pickup, pickTime),
@@ -1273,7 +1273,7 @@ export default function HireBooking({ modelCount = 9 }: { modelCount?: number })
                         )}
                       </div>
                       <p className="mt-3 text-[13px] text-[#595959]">
-                        <Marked text="⟦Every driver needs a valid driving licence.⟧⟪Every driver must be at least 25.⟫ Please also bring the licences and ID to collection." />
+                        <Marked text="Every driver needs a valid driving licence. Please also bring the licences and ID to collection." />
                       </p>
                       {formError && (
                         <p role="alert" className="mt-3 text-sm font-bold text-[#9b1c1c]">
@@ -1375,7 +1375,7 @@ export default function HireBooking({ modelCount = 9 }: { modelCount?: number })
                               <dt className="inline font-bold">Damage liability limit: </dt>
                               <dd className="inline">
                                 {selectedLimit ? (
-                                  <Marked text={ksh(selectedLimit) + "⟦ + VAT⟧ per hire, the most you pay for damage to the vehicle (clause 7)."} />
+                                  <Marked text={ksh(selectedLimit) + " + VAT per hire, the most you pay for damage to the vehicle (clause 7)."} />
                                 ) : (
                                   "Not set"
                                 )}
@@ -1495,7 +1495,7 @@ export default function HireBooking({ modelCount = 9 }: { modelCount?: number })
                           className="mt-px h-[22px] w-[22px] flex-none"
                         />
                         <label htmlFor="termsBox" className="text-sm leading-normal">
-                          <Marked text="I agree to the Rental Terms. I have read and signed the hire agreement, and every driver named on this booking ⟦has⟧⟪is at least 25 with⟫ a valid driving licence." />
+                          <Marked text="I agree to the Rental Terms. I have read and signed the hire agreement, and every driver named on this booking has a valid driving licence." />
                         </label>
                       </div>
                       {formError && (

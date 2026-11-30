@@ -38,8 +38,8 @@ export default function DamageCoverChoice({
   choice: boolean | null; // true: waiver, false: no waiver, null: not chosen yet
   onChoose: (insure: boolean) => void;
 }) {
-  // The damage limits are + VAT (agreement revision -f); "⟦…⟧" highlights the change for review (lib/review.ts).
-  const limitText = limit ? <Marked text={ksh(limit) + "⟦ + VAT⟧"} /> : "the damage liability limit";
+  // The damage limits are + VAT (agreement revision -f); "…" highlights the change for review (lib/review.ts).
+  const limitText = limit ? <Marked text={ksh(limit) + " + VAT"} /> : "the damage liability limit";
   const card = (on: boolean) =>
     "relative block cursor-pointer rounded-xl border-2 p-4 pt-5 transition-colors " +
     (on ? "border-[#171717] bg-white shadow-[0_1px_0_rgba(0,0,0,0.04)]" : "border-[#e5e5e5] bg-[#f5f5f3] hover:border-[#9a9a9a]");

@@ -20,6 +20,7 @@ import DeskCustomers, { type LicenceOnFileRow } from "./DeskCustomers";
 import DeskPerformance from "./DeskPerformance";
 import { canManageDiscountCodes, canSeePerformance, canUseCalendarLink } from "../lib/access";
 import DeskDocuments from "./DeskDocuments";
+import WorkshopHistory from "./WorkshopHistory";
 
 // Staff desk laid out like Homer's fleet dashboard design (V1.5).
 // It only uses the data and actions the desk already had: bookings, the fleet list, staff logins,
@@ -2259,6 +2260,7 @@ export default function HireDesk() {
                               <span className="text-[#595959]">Never</span>
                             )}
                           </Row>
+                          <WorkshopHistory vehicleId={vehicle.id} className="mt-3" />
                           <div className="mt-1.5">
                             <button type="button" onClick={() => setVehEditing(vehicle.id)} className={back ? btnDark : btnLight}>
                               {back ? "Update record" : "Edit record"}

@@ -3,7 +3,14 @@ import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { WorkshopHistoryBody } from "../components/WorkshopHistory";
-import { interpretWorkshopResponse, invoiceTotalInPeriod, maintenanceForPlate, type WorkshopHistory, type WorkshopJob } from "./workshopMaintenance";
+import {
+  interpretWorkshopResponse,
+  invoiceTotalInPeriod,
+  maintenanceForPlate,
+  summarisePlateCosts,
+  type WorkshopHistory,
+  type WorkshopJob,
+} from "./workshopMaintenance";
 
 const SECRET = "fleet-test-secret-not-for-logs";
 
@@ -243,4 +250,29 @@ test("maintenance cost uses the workshop invoice on the day the job left", () =>
   assert.deepEqual(invoiceTotalInPeriod(history, "2026-12-01", "2026-12-01"), { total: 500, invoices: 1 });
   assert.deepEqual(invoiceTotalInPeriod({ state: "none" }, "2026-11-01", "2026-11-30"), { total: 0, invoices: 0 });
   assert.equal(invoiceTotalInPeriod({ state: "unavailable" }, "2026-11-01", "2026-11-30"), null);
+});
+
+test("each car keeps its own maintenance cost when another lookup fails", () => {
+  const cost = summarisePlateCosts(
+    ["KCF 426V", "KAU 675F"],
+    [
+      { total: 18500.46, invoices: 1 },
+      null,
+    ],
+  );
+  assert.equal(cost.state, "unavailable");
+  assert.equal(cost.total, null);
+  assert.deepEqual(cost.byPlate["KCF 426V"], { total: 18500.46, invoices: 1 });
+  assert.equal(cost.byPlate["KAU 675F"], null);
+
+  const complete = summarisePlateCosts(
+    ["KCF 426V", "KAU 675F"],
+    [
+      { total: 18500.46, invoices: 1 },
+      { total: 500, invoices: 1 },
+    ],
+  );
+  assert.equal(complete.state, "ok");
+  assert.equal(complete.total, 19000.46);
+  assert.equal(complete.invoices, 2);
 });

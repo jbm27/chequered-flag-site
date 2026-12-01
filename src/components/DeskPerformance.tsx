@@ -200,11 +200,27 @@ function kshExact(n: number) {
   return "KSh " + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
+type PlateCost = { total: number; invoices: number };
+
 type MaintState =
   | { state: "loading" }
-  | { state: "ok"; total: number; invoices: number }
-  | { state: "unavailable" }
+  | { state: "ok"; total: number; invoices: number; byPlate: Record<string, PlateCost | null> }
+  | { state: "unavailable"; byPlate: Record<string, PlateCost | null> }
   | { state: "error" };
+
+function plateCosts(body: { byPlate?: unknown } | null) {
+  const byPlate: Record<string, PlateCost | null> = {};
+  if (!body || !body.byPlate || typeof body.byPlate !== "object") return byPlate;
+  for (const [plate, value] of Object.entries(body.byPlate)) {
+    if (value && typeof value === "object" && typeof (value as PlateCost).total === "number") {
+      const row = value as PlateCost;
+      byPlate[plate] = { total: row.total, invoices: Number(row.invoices) || 0 };
+    } else {
+      byPlate[plate] = null;
+    }
+  }
+  return byPlate;
+}
 
 export default function DeskPerformance({ today }: { today: string }) {
   const thisYear = Number(today.slice(0, 4));
@@ -280,13 +296,18 @@ export default function DeskPerformance({ today }: { today: string }) {
       .then(async (response) => {
         const body = await response.json().catch(() => null);
         if (!live) return;
-        if (!response.ok || !body || body.state !== "ok") {
-          setMaint(response.ok ? { state: "unavailable" } : { state: "error" });
+        if (!response.ok || !body) {
+          setMaint({ state: "error" });
           return;
         }
-        setMaint({ state: "ok", total: Number(body.total) || 0, invoices: Number(body.invoices) || 0 });
+        const byPlate = plateCosts(body);
+        if (body.state === "ok") {
+          setMaint({ state: "ok", total: Number(body.total) || 0, invoices: Number(body.invoices) || 0, byPlate });
+          return;
+        }
+        setMaint({ state: "unavailable", byPlate });
       })
-      .catch(() => live && setMaint({ state: "unavailable" }));
+      .catch(() => live && setMaint({ state: "unavailable", byPlate: {} }));
     return () => {
       live = false;
     };
@@ -326,6 +347,14 @@ export default function DeskPerformance({ today }: { today: string }) {
         : maint.state === "error"
           ? "Could not load workshop invoices"
           : "Workshop unavailable";
+
+  function maintenanceFor(plate: string) {
+    if (maint.state === "loading") return "…";
+    if (maint.state === "error") return "–";
+    const row = maint.byPlate[plate];
+    if (!row) return "Unavailable";
+    return kshExact(row.total);
+  }
 
   return (
     <div className="grid gap-4">
@@ -618,14 +647,15 @@ export default function DeskPerformance({ today }: { today: string }) {
           </span>
         </div>
         <div className="relative mt-2 overflow-x-auto">
-          <table className="w-full min-w-[640px] border-collapse text-left text-sm">
+          <table className="w-full min-w-[760px] border-collapse text-left text-sm">
             <thead>
               <tr className="border-b border-[#e5e5e5] text-[13px] text-[#595959]">
                 <th className="px-2 py-1.5 font-semibold">Vehicle</th>
                 <th className="px-2 py-1.5 font-semibold">Days out</th>
-                <th className="w-[34%] px-2 py-1.5 font-semibold">Utilisation</th>
+                <th className="w-[28%] px-2 py-1.5 font-semibold">Utilisation</th>
                 <th className="px-2 py-1.5 text-right font-semibold">Income</th>
                 <th className="px-2 py-1.5 text-right font-semibold">Per hire day</th>
+                <th className="px-2 py-1.5 text-right font-semibold">Maintenance</th>
                 <th className="px-2 py-1.5 text-right font-semibold">Odometer</th>
               </tr>
             </thead>
@@ -656,6 +686,7 @@ export default function DeskPerformance({ today }: { today: string }) {
                     </td>
                     <td className="px-2 py-1.5 text-right tabular-nums">{ksh(Math.round(income))}</td>
                     <td className="px-2 py-1.5 text-right tabular-nums">{days ? ksh(Math.round(income / days)) : "–"}</td>
+                    <td className="px-2 py-1.5 text-right tabular-nums">{maintenanceFor(v.plate)}</td>
                     <td className="px-2 py-1.5 text-right tabular-nums text-[#595959]">{v.km ? v.km.toLocaleString("en-US") + " km" : "–"}</td>
                   </tr>
                 );

@@ -249,14 +249,33 @@ async function eachPlate<T>(fn: (plate: string) => Promise<T>) {
   return out;
 }
 
-// Invoice totals for the hire fleet between two dates. Any failed lookup means the total is incomplete.
-export async function fleetMaintenanceCost(from: string, to: string): Promise<
-  { state: "ok"; total: number; invoices: number } | { state: "unavailable" }
-> {
+export type PlateMaintenance = { total: number; invoices: number };
+
+export type FleetMaintenanceCost = {
+  state: "ok" | "unavailable";
+  total: number | null;
+  invoices: number | null;
+  byPlate: Record<string, PlateMaintenance | null>;
+};
+
+// Per car, plus a fleet total. A failed lookup keeps the other cars and leaves the fleet total incomplete.
+export function summarisePlateCosts(plates: string[], parts: (PlateMaintenance | null)[]): FleetMaintenanceCost {
+  const byPlate: Record<string, PlateMaintenance | null> = {};
+  plates.forEach((plate, index) => {
+    byPlate[plate] = parts[index] ?? null;
+  });
+  if (plates.length !== parts.length || parts.some((part) => part === null)) {
+    return { state: "unavailable", total: null, invoices: null, byPlate };
+  }
+  const known = parts.filter((part): part is PlateMaintenance => part !== null);
+  const total = Math.round(known.reduce((sum, part) => sum + part.total, 0) * 100) / 100;
+  const invoices = known.reduce((sum, part) => sum + part.invoices, 0);
+  return { state: "ok", total, invoices, byPlate };
+}
+
+// Invoice totals for the hire fleet between two dates.
+export async function fleetMaintenanceCost(from: string, to: string): Promise<FleetMaintenanceCost> {
+  const plates = FLEET.map((vehicle) => vehicle.plate);
   const parts = await eachPlate(async (plate) => invoiceTotalInPeriod(await maintenanceForPlate(plate), from, to));
-  if (parts.some((part) => part === null)) return { state: "unavailable" };
-  const rows = parts.filter((part): part is { total: number; invoices: number } => part !== null);
-  const total = Math.round(rows.reduce((sum, part) => sum + part.total, 0) * 100) / 100;
-  const invoices = rows.reduce((sum, part) => sum + part.invoices, 0);
-  return { state: "ok", total, invoices };
+  return summarisePlateCosts(plates, parts);
 }

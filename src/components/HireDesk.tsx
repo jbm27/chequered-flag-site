@@ -1612,6 +1612,12 @@ export default function HireDesk() {
                       {ksh(selected.total)}
                       {selected.deliveryManual ? " plus delivery" : ""}
                     </strong>
+                    {selected.priceSetBy && (
+                      <span className="block text-xs font-bold text-[#7a3e00]">
+                        Price set by hand by {selected.priceSetBy} (hire {ksh(selected.hireTotal)}
+                        {selected.insuranceTotal ? ", waiver " + ksh(selected.insuranceTotal) : ""})
+                      </span>
+                    )}
                   </Row>
                   {selected.status !== "cancelled" && (
                     <Row label={(selected.discount || 0) > 0 ? "" : "Discount"}>

@@ -659,6 +659,8 @@ export type StaffBooking = {
   oohNote: string;
   mpesaCode: string;
   staffNote: string;
+  deliveryMode?: string; // none, deliver, both, or collect (set on the desk: picked up at a branch, collected from an address)
+  priceSetBy?: string; // who set the price by hand on the desk; "" for the standard price
   hasDocuments?: boolean;
   licenceOnFile?: boolean; // the main driver's licence was reused from one on file: check it at handover
   paymentLog?: PaymentEntry[];

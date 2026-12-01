@@ -199,6 +199,8 @@ async function setup() {
     );
     -- Payments recorded on the desk (code, amount, who, when), used to spot a code used twice.
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS payment_log jsonb NOT NULL DEFAULT '[]'::jsonb;
+    -- Who set the price by hand on the desk (Edit → Price). '' means the standard price (days × daily rate).
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS price_set_by text NOT NULL DEFAULT '';
     CREATE INDEX IF NOT EXISTS bookings_vehicle_status_idx ON bookings (vehicle_id, status);
     CREATE INDEX IF NOT EXISTS bookings_created_idx ON bookings (created_at DESC);
     -- Licence photos, extra drivers and the signed hire agreement for a website booking (one row per booking).
@@ -943,6 +945,8 @@ function mapStaff(row: Record<string, unknown>): StaffBooking {
     paymentLog: Array.isArray(row.payment_log) ? (row.payment_log as StaffBooking["paymentLog"]) : [],
     licenceOnFile: Boolean(row.licence_on_file),
     deliveryManual: Boolean(row.delivery_manual),
+    deliveryMode: String(row.delivery_mode || "none"),
+    priceSetBy: String(row.price_set_by || ""),
     hireTotal: Number(row.hire_total),
     insuranceTotal: Number(row.insurance_total),
     deliveryFee: row.delivery_fee === null || row.delivery_fee === undefined ? null : Number(row.delivery_fee),
@@ -973,7 +977,7 @@ export async function listBookings() {
             pickup_on::text, return_on::text, pickup_time, return_time, pickup_location,
             delivery_mode, delivery_summary, delivery_detail, delivery_manual,
             days, daily_rate, hire_total, insurance_total, delivery_fee, total_due,
-            ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log,
+            ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
             source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
             overlap_approved, overlap_note, overlap_by,
             EXISTS (SELECT 1 FROM booking_documents d WHERE d.booking_id = bookings.id) AS has_documents,
@@ -1098,12 +1102,32 @@ export type BookingEdit = {
   staffNote: string;
   deliveryFee?: unknown;
   amountPaid?: unknown;
+  // Price set by hand (whole shillings). Blank or missing: the standard price for the dates and model.
+  hireTotal?: unknown;
+  insuranceTotal?: unknown;
+  // Pick-up and drop-off changed on the desk. Missing: the booking keeps its current places (and any map pins).
+  place?: { pickupMode?: unknown; pickupAddress?: unknown; returnMode?: unknown; returnAddress?: unknown };
 };
 
+// The pick-up and drop-off wording for a booking whose places were set on the desk.
+function deskPlaces(location: string, pickupAddress: string, returnAddress: string) {
+  if (pickupAddress && returnAddress) {
+    const same = pickupAddress.toLowerCase() === returnAddress.toLowerCase();
+    return {
+      mode: "both",
+      summary: "Delivered to " + pickupAddress + (same ? ", and collected from there" : ", and collected from " + returnAddress),
+    };
+  }
+  if (pickupAddress) return { mode: "deliver", summary: "Delivered to " + pickupAddress + ". You return it to " + location };
+  if (returnAddress) return { mode: "collect", summary: "Collect at " + location + ". Collected from " + returnAddress + " at the end of the hire" };
+  return { mode: "none", summary: "Collect at " + location };
+}
+
 // Staff correct a booking on the desk. Dates, times, model, customer details, the collision damage waiver, the M-Pesa code,
-// the note and (for a priced delivery) the delivery charge can change. The status stays the same.
+// the note, the delivery charge, and (Homer, 1 Dec 2026) the price, the waiver amount and the pick-up and drop-off places
+// can change. The status stays the same.
 // If the model or dates change on a held or paid booking, a free vehicle is found again, keeping the
-// current vehicle when it is still free. Totals are recalculated from the model's daily rate.
+// current vehicle when it is still free. Totals use the model's daily rate unless staff set the price by hand.
 export async function editBooking(id: string, raw: Partial<BookingEdit>, editedBy: string) {
   await ensureReady();
   const db = pool();
@@ -1150,12 +1174,14 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
       delivery_mode: string;
       delivery_fee: number | null;
       delivery_manual: boolean;
+      delivery_summary: string;
+      delivery_detail: string;
       staff_note: string;
       discount: number;
       overlap_approved: boolean;
     }>(
-      `SELECT status, vehicle_id, model_name, pickup_on::text, delivery_mode, delivery_fee, delivery_manual, staff_note, discount,
-              overlap_approved
+      `SELECT status, vehicle_id, model_name, pickup_on::text, delivery_mode, delivery_fee, delivery_manual, delivery_summary,
+              delivery_detail, staff_note, discount, overlap_approved
        FROM bookings WHERE id = $1 FOR UPDATE`,
       [id],
     );
@@ -1165,12 +1191,49 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
     const today = todayNairobi();
     if (pickup < today && pickup !== row.pickup_on) throw staffError("The pick-up date cannot be moved into the past.", 400);
 
+    // Pick-up and drop-off places changed on the desk (not on a delivery quote: hold it first).
+    let deliveryMode = row.delivery_mode;
+    let deliverySummary = row.delivery_summary;
+    let deliveryDetailText = row.delivery_detail || "";
+    let deliveryManual = row.delivery_manual;
+    if (raw.place) {
+      if (row.status === "quote") throw staffError("Hold the delivery quote first, then change the pick-up or drop-off.", 409);
+      const address = (mode: unknown, value: unknown, what: string) => {
+        if (mode !== "address") return "";
+        const textValue = text(value, 200);
+        if (textValue.length < 3) throw staffError("Enter the " + what + " address.", 400);
+        return textValue;
+      };
+      const pickupAddress = address(raw.place.pickupMode, raw.place.pickupAddress, "delivery");
+      const returnAddress = address(raw.place.returnMode, raw.place.returnAddress, "collection");
+      const places = deskPlaces(location, pickupAddress, returnAddress);
+      deliveryMode = places.mode;
+      deliverySummary = places.summary;
+      deliveryManual = false;
+      deliveryDetailText =
+        places.mode === "none"
+          ? ""
+          : "Set on the desk by " + editedBy.slice(0, 60) + " on " + todayNairobi() + "." +
+            (pickupAddress ? "\nDelivery to: " + pickupAddress : "") +
+            (returnAddress ? "\nCollection from: " + returnAddress : "");
+    } else if (row.delivery_mode === "none") {
+      deliverySummary = "Collect at " + location;
+    } else if (row.delivery_mode === "deliver" && / You return it to /.test(row.delivery_summary)) {
+      deliverySummary = row.delivery_summary.replace(/ You return it to .*$/, " You return it to " + location);
+    } else if (row.delivery_mode === "collect") {
+      deliverySummary = row.delivery_summary.replace(/^Collect at .*?\. Collected from /, "Collect at " + location + ". Collected from ");
+    }
+
     // Delivery charge: staff can correct it on a priced delivery. Quotes keep using Hold the vehicle.
     let fee = row.delivery_fee === null || row.delivery_fee === undefined ? null : Number(row.delivery_fee);
-    if (row.status !== "quote" && row.delivery_mode !== "none" && raw.deliveryFee !== undefined && raw.deliveryFee !== "") {
+    if (deliveryMode === "none") fee = null;
+    else if (row.status !== "quote" && raw.deliveryFee !== undefined && raw.deliveryFee !== "") {
       const parsed = wholeShillings(raw.deliveryFee);
       if (parsed === null) throw staffError("Enter the delivery charge as a whole number of shillings.", 400);
       fee = parsed;
+    }
+    if (raw.place && deliveryMode !== "none" && fee === null) {
+      throw staffError("Enter the delivery and collection charge (0 if it's free).", 400);
     }
 
     let vehicleId: string | null = row.vehicle_id;
@@ -1210,8 +1273,19 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
     }
 
     const days = hireDays(pickup, returnOn);
-    const hireTotal = days * model.rate;
-    const insuranceTotal = raw.insure && model.addon > 0 ? days * model.addon : 0;
+    // The price: the standard price for the dates and model, unless staff typed their own (not on a quote).
+    const standardHire = days * model.rate;
+    const standardCover = raw.insure && model.addon > 0 ? days * model.addon : 0;
+    const typed = (value: unknown, what: string) => {
+      if (value === undefined || value === null || String(value).trim() === "" || row.status === "quote") return null;
+      const parsed = wholeShillings(value);
+      if (parsed === null) throw staffError("Enter the " + what + " as a whole number of shillings.", 400);
+      return parsed;
+    };
+    const hireTotal = typed(raw.hireTotal, "hire charge") ?? standardHire;
+    const insuranceTotal = raw.insure ? typed(raw.insuranceTotal, "waiver charge") ?? standardCover : 0;
+    const priceSetBy = hireTotal !== standardHire || insuranceTotal !== standardCover ? editedBy.slice(0, 60) : "";
+    const dailyRate = hireTotal === standardHire ? model.rate : Math.round(hireTotal / Math.max(1, days));
     const discount = Number(row.discount || 0);
     if (discount > hireTotal + insuranceTotal + (fee || 0)) {
       throw staffError(
@@ -1243,7 +1317,8 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
            pickup_on = $7, return_on = $8, pickup_time = $9, return_time = $10, pickup_location = $11,
            days = $12, daily_rate = $13, hire_total = $14, insurance_total = $15, delivery_fee = $16, total_due = $17,
            ooh = $18, ooh_note = $19, mpesa_code = $20, staff_note = $21,
-           amount_paid = COALESCE($22::integer, amount_paid)
+           amount_paid = COALESCE($22::integer, amount_paid),
+           delivery_mode = $23, delivery_summary = $24, delivery_detail = $25, delivery_manual = $26, price_set_by = $27
        WHERE id = $1`,
       [
         id,
@@ -1258,7 +1333,7 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
         retTime,
         location,
         days,
-        model.rate,
+        dailyRate,
         hireTotal,
         insuranceTotal,
         fee,
@@ -1268,6 +1343,11 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
         mpesaCode,
         staffNote,
         amountPaid,
+        deliveryMode,
+        deliverySummary,
+        deliveryDetailText,
+        deliveryManual,
+        priceSetBy,
       ],
     );
     await client.query("COMMIT");

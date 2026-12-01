@@ -130,7 +130,9 @@ export default function DeskEditBooking({
 
   const model = models.find((item) => item.id === modelId) || models[0];
   const validDates = dayNumber(pickup) !== null && dayNumber(returnOn) !== null && returnOn >= pickup;
-  const days = validDates ? hireDays(pickup, returnOn) : 0;
+  // Unchanged dates and model keep the booking's stored days and price (the server does the same).
+  const unchanged = pickup === booking.pickup && returnOn === booking.returnOn && model?.name === booking.model;
+  const days = !validDates ? 0 : unchanged ? booking.days : hireDays(pickup, returnOn);
   const hours = outOfHours(pickup, returnOn, pickTime, retTime);
   const holdsVehicle = booking.status === "pending" || booking.status === "confirmed";
 
@@ -147,8 +149,9 @@ export default function DeskEditBooking({
     }).length;
   }, [model, holds, pickup, returnOn, validDates, booking.id, booking.vehicleId, booking.overlapApproved]);
 
-  const standardHire = model ? days * model.rate : 0;
-  const standardCover = model && insure ? days * model.addon : 0;
+  const keepStored = unchanged && !booking.priceSetBy;
+  const standardHire = keepStored ? booking.hireTotal : model ? days * model.rate : 0;
+  const standardCover = !model || !insure ? 0 : keepStored && booking.insuranceTotal > 0 ? booking.insuranceTotal : days * model.addon;
   const hireTotal = !isQuote && hireTouched ? whole(hireText) ?? 0 : standardHire;
   const coverTotal = !insure ? 0 : !isQuote && coverTouched ? whole(coverText) ?? 0 : standardCover;
   const fee = feeEditable ? whole(deliveryFee) ?? 0 : usesAddress ? booking.deliveryFee || 0 : 0;

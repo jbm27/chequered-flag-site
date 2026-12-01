@@ -35,7 +35,9 @@ export const MAX_IMAGE_SIDE = 4000;
 // limits + VAT (7.2); refunds "will" be made (1.4). Clauses 3.3 (deposit) and 11.2 (admin fee) are unchanged until
 // Homer and James decide. The wording below carries review markers (lib/review.ts); AGREEMENT_TEXT is clean.
 // Also in -f (Homer, 26 Nov 2026): no minimum age. The insurer only requires a valid driving licence (2.1).
-export const AGREEMENT_VERSION = "online-hire-agreement-2026-11-revised-f";
+// -g (Homer, 1 Dec 2026): hire days are calendar days, whatever the times; late returns are charged per extra
+// calendar day (3.2 and the Booking Schedule). Marked for review (lib/review.ts).
+export const AGREEMENT_VERSION = "online-hire-agreement-2026-12-revised-g";
 export const AGREEMENT_TITLE = "Self-drive vehicle hire agreement";
 export const AGREEMENT_MARKED: string[] = [
   "Contracting company: The Chequered Flag Ltd. (“Company”, “we”, “us”). Registered address: " + COMPANY.postal + ". Booking enquiries and incident contact: " + CONTACT.phoneDisplay + ", " + CONTACT.email + ".",
@@ -54,7 +56,7 @@ export const AGREEMENT_MARKED: string[] = [
   "2.3 The Hirer confirms that information supplied is accurate and shall promptly disclose relevant restrictions, disqualifications or circumstances that legally prevent any proposed driver from operating the vehicle. The Company will not routinely request sensitive medical details unless necessary and lawfully justified.",
   "# 3. Payments, rental periods and deposits",
   "3.1 The Total Booking Price is due in full when the booking is placed. The booking platform shall show whether stated prices include VAT and any other mandatory charges. Charges set out in this agreement, including the cancellation fee (clause 4), fuel, excess mileage, late returns, fines and damage, may be charged without further agreement.",
-  "3.2 Rental periods are measured in consecutive 24-hour blocks beginning at the agreed collection time. If the vehicle is returned after the agreed return time, an additional 24-hour rental period will be charged at the daily rate disclosed in the Booking Schedule for each 24 hours, or part of 24 hours, after the agreed return time. A late return must be reported promptly and does not extend insurance or permission to drive automatically.",
+  "3.2 ⟦Hire is charged per calendar day: every day from the collection date to the return date, both included, counts as a hire day, whatever the collection and return times. For example, collection on the 15th at 16:00 and return on the 17th at 09:00 is 3 hire days.⟧⟪Rental periods are measured in consecutive 24-hour blocks beginning at the agreed collection time.⟫ If the vehicle is returned after the agreed return ⟦date, each extra calendar day it is kept will be charged⟧⟪time, an additional 24-hour rental period will be charged⟫ at the daily rate disclosed in the Booking Schedule⟪ for each 24 hours, or part of 24 hours, after the agreed return time⟫. A late return must be reported promptly and does not extend insurance or permission to drive automatically.",
   "3.3 A security deposit, where expressly specified, is separate from the rental payment and from the damage liability limit. The Company may deduct only documented sums properly owed under this agreement, with an itemised explanation. The undisputed balance shall be released or refunded within 7 business days after vehicle return, except where a documented pending claim reasonably requires a longer hold, which must be explained to the Hirer. Bank or card processing times may vary.",
   "3.4 Parking charges, traffic fines, tolls, fuel shortfalls, excess mileage and agreed optional extras are payable by the Hirer on demand and supported by records; they do not increase the cap for vehicle damage in clause 7.",
   "# 4. Cancellations and refunds",
@@ -220,7 +222,8 @@ export function bookingScheduleMarked(v: ScheduleValues): [string, string][] {
     ["Security deposit, if applicable", "None"],
     ["Fuel / special restrictions", FUEL_POLICY_MARKED],
     ["Cancellation", CANCELLATION_SUMMARY_MARKED],
-    ["Late returns", "An extra 24-hour period is charged for each 24 hours, or part of 24 hours, after the agreed return time (clause 3.2)"],
+    ["⟦Hire days⟧", "⟦Charged per calendar day, from the collection date to the return date, both included, whatever the times (clause 3.2)⟧"],
+    ["Late returns", "⟦Each extra calendar day after the agreed return date is charged at the daily rate⟧⟪An extra 24-hour period is charged for each 24 hours, or part of 24 hours, after the agreed return time⟫ (clause 3.2)"],
     ["Condition report", "Paper handover form, inspected and signed by the hirer and our representative before the vehicle is driven away (section B)"],
   ];
 }

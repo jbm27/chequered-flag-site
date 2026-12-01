@@ -380,7 +380,8 @@ export async function loadAvailability(pickup: string, returnOn: string, from: s
   const calendar = Array.from({ length: 21 }, (_, index) => addDays(calendarFrom, index));
   const horizon = addDays(today, 180);
   const busy = await busyBookings(db, today, horizon);
-  const span = returnOn === pickup ? 0 : hireDays(pickup, returnOn);
+  // How many days after the pick-up the return is (not the hire days), to keep the same length when suggesting dates.
+  const span = Math.max(0, (dayNumber(returnOn) ?? 0) - (dayNumber(pickup) ?? 0));
   const returnForSpan = (start: string) => (span === 0 ? start : addDays(start, span));
 
   const models: PublicModelCard[] = fleetModels().map((model) => {
@@ -1179,9 +1180,14 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
       staff_note: string;
       discount: number;
       overlap_approved: boolean;
+      return_on: string;
+      days: number;
+      hire_total: number;
+      insurance_total: number;
+      price_set_by: string;
     }>(
       `SELECT status, vehicle_id, model_name, pickup_on::text, delivery_mode, delivery_fee, delivery_manual, delivery_summary,
-              delivery_detail, staff_note, discount, overlap_approved
+              delivery_detail, staff_note, discount, overlap_approved, return_on::text, days, hire_total, insurance_total, price_set_by
        FROM bookings WHERE id = $1 FOR UPDATE`,
       [id],
     );
@@ -1272,10 +1278,18 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
       if (!vehicleId) throw staffError("No " + model.name + " is free for those dates.", 409);
     }
 
-    const days = hireDays(pickup, returnOn);
+    // A booking whose dates and model don't change keeps its stored days and price (so bookings made before hire
+    // days became calendar days don't change price when staff edit something else). Otherwise: the standard price.
+    const unchanged = pickup === row.pickup_on && returnOn === row.return_on && model.name === row.model_name;
+    const days = unchanged ? Number(row.days) : hireDays(pickup, returnOn);
     // The price: the standard price for the dates and model, unless staff typed their own (not on a quote).
-    const standardHire = days * model.rate;
-    const standardCover = raw.insure && model.addon > 0 ? days * model.addon : 0;
+    const standardHire = unchanged && !row.price_set_by ? Number(row.hire_total) : days * model.rate;
+    const standardCover =
+      raw.insure && model.addon > 0
+        ? unchanged && !row.price_set_by && Number(row.insurance_total) > 0
+          ? Number(row.insurance_total)
+          : days * model.addon
+        : 0;
     const typed = (value: unknown, what: string) => {
       if (value === undefined || value === null || String(value).trim() === "" || row.status === "quote") return null;
       const parsed = wholeShillings(value);

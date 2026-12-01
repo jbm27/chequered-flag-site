@@ -205,11 +205,14 @@ export function formatDayShort(iso: string) {
   });
 }
 
+// Hire days are calendar days (Homer, 1 Dec 2026): every day from the collection date to the return date counts,
+// whatever the times. 15th → 15th = 1 day, 15th → 16th = 2 days, 15th 16:00 → 17th 09:00 = 3 days.
+// (Before, nights were counted: 15th → 16th was 1 day.) Bookings made before keep their stored days and price.
 export function hireDays(pickup: string, returnOn: string) {
   const start = dayNumber(pickup);
   const end = dayNumber(returnOn);
   if (start === null || end === null || end < start) return 0;
-  return Math.max(1, end - start);
+  return end - start + 1;
 }
 
 export function exclusiveEnd(pickup: string, returnOn: string) {

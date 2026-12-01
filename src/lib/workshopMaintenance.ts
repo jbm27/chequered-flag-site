@@ -1,0 +1,208 @@
+// Server-only. The hire desk reads workshop history; it does not store a second copy.
+// HIRE_FLEET_API_KEY is read here and sent only to the workshop. Never log it or the Authorization header.
+
+const WORKSHOP_MAINTENANCE_URL =
+  "https://workshopmanagementproductiona8e5.up.railway.app/api/fleet/maintenance";
+const CACHE_MS = 5 * 60 * 1000;
+const TIMEOUT_MS = 8000;
+
+export type WorkshopJob = {
+  jobNumber: string | null;
+  status: string | null;
+  description: string | null;
+  dateIn: string | null;
+  dateOut: string | null;
+  odometerIn: number | null;
+  odometerOut: number | null;
+  work: string[];
+  invoiceNumber: string | null;
+  invoiceTotal: number | null;
+};
+
+export type WorkshopHistory =
+  | {
+      state: "record";
+      nextService: { km: number | null; date: string | null };
+      jobs: WorkshopJob[];
+    }
+  | { state: "none" }
+  | { state: "unavailable" };
+
+type CacheEntry = { expires: number; value: WorkshopHistory };
+
+const globalStore = globalThis as unknown as {
+  workshopMaintenanceCache?: Map<string, CacheEntry>;
+  workshopMaintenanceInflight?: Map<string, Promise<WorkshopHistory>>;
+  workshopMaintenanceWarned?: boolean;
+};
+
+function cache() {
+  if (!globalStore.workshopMaintenanceCache) globalStore.workshopMaintenanceCache = new Map();
+  return globalStore.workshopMaintenanceCache;
+}
+
+function inflight() {
+  if (!globalStore.workshopMaintenanceInflight) globalStore.workshopMaintenanceInflight = new Map();
+  return globalStore.workshopMaintenanceInflight;
+}
+
+function text(value: unknown, max: number) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, max);
+}
+
+function reading(value: unknown) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return value;
+}
+
+function money(value: unknown) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return Math.round(value * 100) / 100;
+}
+
+function stamp(value: string | null) {
+  if (!value) return 0;
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?/.exec(value);
+  if (!match) return 0;
+  const time = Date.UTC(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3]),
+    Number(match[4] || 0),
+    Number(match[5] || 0),
+    Number(match[6] || 0),
+  );
+  return Number.isNaN(time) ? 0 : time;
+}
+
+function jobFrom(value: unknown): WorkshopJob | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  const work = Array.isArray(row.work)
+    ? row.work.map((item) => text(item, 500)).filter((item): item is string => Boolean(item)).slice(0, 100)
+    : [];
+  const job: WorkshopJob = {
+    jobNumber: text(row.job_number, 40),
+    status: text(row.status, 40),
+    description: text(row.description, 2000),
+    dateIn: text(row.date_in, 32),
+    dateOut: text(row.date_out, 32),
+    odometerIn: reading(row.odometer_in),
+    odometerOut: reading(row.odometer_out),
+    work,
+    invoiceNumber: text(row.invoice_number, 40),
+    invoiceTotal: money(row.invoice_total),
+  };
+  const visible =
+    job.jobNumber ||
+    job.status ||
+    job.description ||
+    job.dateIn ||
+    job.dateOut ||
+    job.odometerIn != null ||
+    job.odometerOut != null ||
+    job.work.length > 0 ||
+    job.invoiceNumber ||
+    job.invoiceTotal != null;
+  return visible ? job : null;
+}
+
+export function interpretWorkshopResponse(body: unknown): WorkshopHistory {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return { state: "unavailable" };
+  const record = body as Record<string, unknown>;
+  if (record.found === false) return { state: "none" };
+  if (record.found !== true || !Array.isArray(record.jobs)) return { state: "unavailable" };
+
+  const next = record.next_service;
+  let km: number | null = null;
+  let date: string | null = null;
+  if (next && typeof next === "object" && !Array.isArray(next)) {
+    const service = next as Record<string, unknown>;
+    km = reading(service.km);
+    date = text(service.date, 32);
+  }
+
+  const jobs = record.jobs.map(jobFrom).filter((job): job is WorkshopJob => Boolean(job)).slice(0, 200);
+  jobs.sort((a, b) => stamp(b.dateIn) - stamp(a.dateIn));
+  return { state: "record", nextService: { km, date }, jobs };
+}
+
+async function requestWorkshop(plate: string): Promise<WorkshopHistory> {
+  const key = process.env.HIRE_FLEET_API_KEY?.trim() || "";
+  if (!key) {
+    if (!globalStore.workshopMaintenanceWarned) {
+      globalStore.workshopMaintenanceWarned = true;
+      console.error("workshop maintenance lookup is not configured");
+    }
+    return { state: "unavailable" };
+  }
+
+  const url = new URL(WORKSHOP_MAINTENANCE_URL);
+  url.searchParams.set("registration", plate);
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${key}`,
+      },
+      cache: "no-store",
+      redirect: "manual",
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch {
+    console.error("workshop maintenance lookup failed");
+    return { state: "unavailable" };
+  }
+
+  if (response.status !== 200) {
+    console.error("workshop maintenance lookup failed", response.status);
+    await response.body?.cancel().catch(() => undefined);
+    return { state: "unavailable" };
+  }
+
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    console.error("workshop maintenance lookup failed");
+    return { state: "unavailable" };
+  }
+
+  const history = interpretWorkshopResponse(payload);
+  if (history.state === "unavailable") console.error("workshop maintenance lookup failed");
+  return history;
+}
+
+export async function maintenanceForPlate(plate: string): Promise<WorkshopHistory> {
+  const stored = String(plate ?? "");
+  const hit = cache().get(stored);
+  if (hit && hit.expires > Date.now()) return hit.value;
+
+  const pending = inflight().get(stored);
+  if (pending) return pending;
+
+  const request = requestWorkshop(stored)
+    .then((value) => {
+      if (value.state !== "unavailable") {
+        const store = cache();
+        if (store.size > 100) {
+          const oldest = store.keys().next().value;
+          if (oldest !== undefined) store.delete(oldest);
+        }
+        store.set(stored, { expires: Date.now() + CACHE_MS, value });
+      }
+      return value;
+    })
+    .finally(() => {
+      inflight().delete(stored);
+    });
+
+  inflight().set(stored, request);
+  return request;
+}

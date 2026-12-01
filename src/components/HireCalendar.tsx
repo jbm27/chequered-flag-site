@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useMemo, useState } from "react";
 import { addDays, dayNumber, formatDay, formatDayShort, ksh, todayNairobi, type StaffBooking } from "../lib/hire";
 
@@ -202,8 +203,11 @@ export default function HireCalendar({
             {rows.map(({ vehicle, mine }) => (
               <div key={vehicle.id} className="grid border-t border-neutral-100" style={{ gridTemplateColumns: "220px 1fr" }}>
                 <div className="px-3 py-3">
-                  <p className="text-sm font-medium">{vehicle.model}</p>
-                  <p className="text-xs text-neutral-500">{vehicle.plate}</p>
+                  <Link href={"/manage/vehicles/" + vehicle.id} className="block">
+                    <p className="text-sm font-medium">{vehicle.model}</p>
+                    <p className="text-xs text-neutral-500">{vehicle.plate}</p>
+                    <p className="mt-1 text-xs underline">Workshop history</p>
+                  </Link>
                 </div>
                 <div className="relative h-16">
                   {mine.map((booking) => {
@@ -246,6 +250,13 @@ export default function HireCalendar({
       {selected && (
         <section className="rounded-xl border border-neutral-200 p-5">
           <h2 className="text-lg font-semibold">{selected.reference} · {selected.model}{selected.plate ? " · " + selected.plate : ""}</h2>
+          {selected.vehicleId && (
+            <p className="mt-2 text-sm">
+              <Link href={"/manage/vehicles/" + selected.vehicleId} className="underline">
+                Workshop history
+              </Link>
+            </p>
+          )}
           <p className="mt-1 text-sm text-neutral-600">{selected.customerName} · {selected.phone} · {selected.email}</p>
           <p className="mt-3 text-sm">{formatDay(selected.pickup)}, {selected.pickTime} to {formatDay(selected.returnOn)}, {selected.retTime} · {selected.location}</p>
           <p className="mt-1 text-sm">{selected.deliverySummary}</p>

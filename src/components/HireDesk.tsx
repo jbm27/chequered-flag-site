@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import HireCalendar, { type DeskVehicle } from "./HireCalendar";
 import { formatDay, ksh, type StaffBooking } from "../lib/hire";
@@ -441,6 +442,13 @@ export default function HireDesk() {
               {booking.mpesaCode ? " · M-Pesa " + booking.mpesaCode : " · no M-Pesa code yet"}
             </p>
             {booking.staffNote && <p className="mt-1 text-sm text-neutral-600">Note: {booking.staffNote}</p>}
+            {booking.vehicleId && (
+              <p className="mt-2 text-sm">
+                <Link href={"/manage/vehicles/" + booking.vehicleId} className="underline">
+                  Workshop history
+                </Link>
+              </p>
+            )}
             {(booking.status === "pending" || booking.status === "confirmed" || booking.status === "quote") && (
               <div className="mt-4 space-y-3">
                 <label className="block text-sm">

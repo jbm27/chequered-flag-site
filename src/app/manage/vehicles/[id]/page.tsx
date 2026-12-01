@@ -47,7 +47,7 @@ export default async function HireCarPage({ params }: { params: { id: string } }
       <a href="/manage" className="text-sm text-neutral-600 hover:text-neutral-800">
         ← Hire desk
       </a>
-      <h1 className="mt-6 text-3xl font-semibold tracking-tight">{vehicle.model}</h1>
+      <h1 className="mt-6 text-3xl font-semibold tracking-tight">{vehicle.make || vehicle.model}</h1>
       <p className="mt-2 text-sm text-neutral-600">
         {vehicle.plate} · {categoryLabel(vehicle.category)} · {vehicle.seats} seats
       </p>

@@ -1,0 +1,25 @@
+// Who can see what on the hire desk.
+// Performance analysis (income, utilisation): only these desk usernames, as Homer asked (Nov 2026).
+// Checked on the server in /api/hire/staff/performance; the desk only hides the section for everyone else.
+// When James adds roles to staff logins, this list can move to a role instead.
+export const PERFORMANCE_USERS = ["homer.johnstone", "james.boyd.moss"];
+
+export function canSeePerformance(username: string | null | undefined) {
+  return Boolean(username) && PERFORMANCE_USERS.includes(String(username).trim().toLowerCase());
+}
+
+// Calendar link (subscribe to the bookings from Google Calendar): only Homer for now (Nov 2026).
+// Checked on the server when the link is made and every time the calendar is read.
+export const CALENDAR_LINK_USERS = ["homer.johnstone"];
+
+export function canUseCalendarLink(username: string | null | undefined) {
+  return Boolean(username) && CALENDAR_LINK_USERS.includes(String(username).trim().toLowerCase());
+}
+
+// Discount codes (made on the desk, typed in by customers at checkout): only Homer and James (Nov 2026).
+// Checked on the server when codes are listed, made or removed.
+export const DISCOUNT_CODE_USERS = ["homer.johnstone", "james.boyd.moss"];
+
+export function canManageDiscountCodes(username: string | null | undefined) {
+  return Boolean(username) && DISCOUNT_CODE_USERS.includes(String(username).trim().toLowerCase());
+}

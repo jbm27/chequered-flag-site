@@ -73,7 +73,7 @@ function asHistory(value: unknown): WorkshopView | null {
   };
 }
 
-export default function WorkshopHistory({ vehicleId }: { vehicleId: string }) {
+export default function WorkshopHistory({ vehicleId, className = "mt-8" }: { vehicleId: string; className?: string }) {
   const [history, setHistory] = useState<WorkshopView | null>(null);
   const [failed, setFailed] = useState(false);
 
@@ -102,7 +102,7 @@ export default function WorkshopHistory({ vehicleId }: { vehicleId: string }) {
 
   if (history === null && !failed) {
     return (
-      <section className="mt-8">
+      <section className={className}>
         <h2 className="text-xl font-semibold tracking-tight">Workshop history</h2>
         <p className="mt-3 text-sm text-neutral-600" role="status">
           Checking the workshop…
@@ -111,14 +111,14 @@ export default function WorkshopHistory({ vehicleId }: { vehicleId: string }) {
     );
   }
 
-  return <WorkshopHistoryBody history={failed || !history ? { state: "unavailable" } : history} />;
+  return <WorkshopHistoryBody history={failed || !history ? { state: "unavailable" } : history} className={className} />;
 }
 
-export function WorkshopHistoryBody({ history }: { history: WorkshopView }) {
+export function WorkshopHistoryBody({ history, className = "mt-8" }: { history: WorkshopView; className?: string }) {
   const next = history.state === "record" ? history.nextService : null;
 
   return (
-    <section className="mt-8">
+    <section className={className}>
       <h2 className="text-xl font-semibold tracking-tight">Workshop history</h2>
       {history.state === "unavailable" && (
         <p className="mt-3 text-sm text-neutral-800" role="status">

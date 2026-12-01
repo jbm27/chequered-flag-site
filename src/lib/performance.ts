@@ -1,6 +1,8 @@
 // Performance analysis figures (owners only), shared by the desk section and its PDF / Word / Excel downloads.
 // Modelled on the "Car Hire Analysis" spreadsheet.
 
+import { addDays } from "./hire";
+
 export const UTILISATION_TARGET = 0.7;
 export const DAILY_REVENUE_TARGET = { saloon: 2500, suv: 8500 }; // per vehicle per hire day, net of VAT (as in the spreadsheet)
 
@@ -68,6 +70,83 @@ export function monthStats(data: YearData, month: number): MonthStats {
     },
     targetIncome:
       (DAILY_REVENUE_TARGET.saloon * counts.saloon + DAILY_REVENUE_TARGET.suv * counts.suv) * UTILISATION_TARGET * reportDays,
+  };
+}
+
+export type PeriodStats = MonthStats & { from: string; to: string; dates: string[] };
+
+export function datesInPeriod(from: string, to: string) {
+  const dates: string[] = [];
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || from > to) return dates;
+  let day = from;
+  while (day <= to) {
+    dates.push(day);
+    if (dates.length > 366) return [];
+    const next = addDays(day, 1);
+    if (next <= day) break;
+    day = next;
+  }
+  return dates;
+}
+
+function yearIndex(iso: string) {
+  const year = Number(iso.slice(0, 4));
+  const start = Date.UTC(year, 0, 1);
+  return { year, index: Math.round((Date.parse(iso + "T00:00:00Z") - start) / 864e5) };
+}
+
+// Hire days and income between two dates, inclusive. Days after `today` are not counted.
+// Returns null until every year in the period has been loaded.
+export function periodStats(byYear: Record<number, YearData>, from: string, to: string): PeriodStats | null {
+  const dates = datesInPeriod(from, to);
+  if (!dates.length) return null;
+  const years = Array.from(new Set(dates.map((iso) => Number(iso.slice(0, 4)))));
+  if (years.some((year) => !byYear[year])) return null;
+  const base = byYear[years[years.length - 1]];
+  const today = years.map((year) => byYear[year].today).sort().at(-1) || base.today;
+  const reportDays = dates.filter((iso) => iso <= today).length;
+  const perDay = dates.map((iso) => ({ day: Number(iso.slice(8, 10)), cars: 0, income: 0 }));
+  const perVehicle = base.vehicles.map((v) => ({ v, days: 0, income: 0 }));
+  perVehicle.forEach((row) => {
+    dates.forEach((iso, i) => {
+      if (iso > today) return;
+      const { year, index } = yearIndex(iso);
+      const value = byYear[year].days[row.v.id]?.[index];
+      if (value === null || value === undefined) return;
+      row.days += 1;
+      row.income += value;
+      perDay[i].cars += 1;
+      perDay[i].income += value;
+    });
+  });
+  const counts = { saloon: 0, suv: 0 };
+  const days = { saloon: 0, suv: 0 };
+  perVehicle.forEach((row) => {
+    counts[group(row.v.category)] += 1;
+    days[group(row.v.category)] += row.days;
+  });
+  const hireDays = days.saloon + days.suv;
+  const income = perVehicle.reduce((sum, row) => sum + row.income, 0);
+  const cap = (n: number) => n * reportDays;
+  return {
+    month: Number(from.slice(5, 7)) - 1,
+    dim: dates.length,
+    reportDays,
+    perDay,
+    perVehicle,
+    income,
+    hireDays,
+    counts,
+    util: {
+      saloon: cap(counts.saloon) ? days.saloon / cap(counts.saloon) : NaN,
+      suv: cap(counts.suv) ? days.suv / cap(counts.suv) : NaN,
+      all: cap(counts.saloon + counts.suv) ? hireDays / cap(counts.saloon + counts.suv) : NaN,
+    },
+    targetIncome:
+      (DAILY_REVENUE_TARGET.saloon * counts.saloon + DAILY_REVENUE_TARGET.suv * counts.suv) * UTILISATION_TARGET * reportDays,
+    from,
+    to,
+    dates,
   };
 }
 

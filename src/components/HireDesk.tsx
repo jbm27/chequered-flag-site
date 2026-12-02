@@ -48,6 +48,7 @@ export type DeskVehicle = {
 
 type Chip = { label: string; bg: string; fg: string; bd: string };
 type SectionKey = "overview" | "calendar" | "table" | "payments" | "customers" | "performance" | "vehicles" | "compare" | "schedule" | "reviews" | "codes";
+const VIEW_KEYS = ["overview", "calendar", "table", "payments", "customers", "performance", "vehicles", "compare", "schedule", "reviews", "codes"] as const;
 
 const WIN = 28;
 // Payment colours (Homer, Nov 2026): dark green paid in full, yellow part paid, red nothing paid yet.
@@ -236,6 +237,9 @@ export default function HireDesk() {
   const [role, setRole] = useState("");
   const [showGate, setShowGate] = useState(false);
   const [activeSection, setActiveSection] = useState<SectionKey | "">("");
+  // Which section is the main page (Homer, 2 Dec 2026): one at a time, chosen from the menu, or "all" for the long
+  // page. Kept in the address (#vehicles), so refreshing keeps it and Back goes to the previous section.
+  const [view, setView] = useState<SectionKey | "all">("calendar");
   const [menuOpen, setMenuOpen] = useState(false);
   const [memberName, setMemberName] = useState("");
   const [memberPassword, setMemberPassword] = useState("");
@@ -385,6 +389,19 @@ export default function HireDesk() {
       window.removeEventListener("scroll", onScroll);
     };
   }, [signedIn, role]);
+
+  useEffect(() => {
+    const fromHash = () => {
+      const key = window.location.hash.replace("#", "");
+      if (key === "all" || (VIEW_KEYS as readonly string[]).includes(key)) {
+        setView(key as SectionKey | "all");
+        if (key !== "all") setOpen((value) => ({ ...value, [key]: true }));
+      }
+    };
+    fromHash();
+    window.addEventListener("hashchange", fromHash);
+    return () => window.removeEventListener("hashchange", fromHash);
+  }, []);
 
   async function signIn(event: React.FormEvent) {
     event.preventDefault();
@@ -807,20 +824,25 @@ export default function HireDesk() {
     ...(canManageDiscountCodes(signedIn) ? [{ key: "codes" as SectionKey, label: "Discount codes" }] : []),
     { key: "reviews", label: "Customer reviews" },
   ];
-  function goTo(key: SectionKey) {
-    setOpen((value) => ({ ...value, [key]: true }));
+  function goTo(key: SectionKey | "all") {
+    if (key !== "all") setOpen((value) => ({ ...value, [key]: true }));
+    setView(key);
     setMenuOpen(false);
-    window.setTimeout(() => document.getElementById("sec-" + key)?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+    if (window.location.hash !== "#" + key) window.history.pushState(null, "", "#" + key);
+    window.scrollTo({ top: 0 });
   }
+  // Show a section only when it's the main page (or every section on the long page).
+  const vis = (key: SectionKey) => (view === "all" || view === key ? "" : " hidden");
+  const viewing = view === "all" ? activeSection : view;
   const menuButton = (item: { key: SectionKey; label: string }) => (
     <button
       key={item.key}
       type="button"
       onClick={() => goTo(item.key)}
-      aria-current={activeSection === item.key ? "true" : undefined}
+      aria-current={viewing === item.key ? "page" : undefined}
       className={
         "flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm " +
-        (activeSection === item.key ? "bg-[#171717] font-bold text-white" : "text-[#171717] hover:bg-[#ebebe8]")
+        (viewing === item.key ? "bg-[#171717] font-bold text-white" : "text-[#171717] hover:bg-[#ebebe8]")
       }
     >
       <span>{item.label}</span>
@@ -829,6 +851,17 @@ export default function HireDesk() {
   );
   const menuExtras = (
     <>
+      <button
+        type="button"
+        onClick={() => goTo("all")}
+        aria-current={view === "all" ? "page" : undefined}
+        className={
+          "w-full rounded-lg px-3 py-2 text-left text-sm " +
+          (view === "all" ? "bg-[#ebebe8] font-bold text-[#171717]" : "text-[#595959] hover:bg-[#ebebe8]")
+        }
+      >
+        Show all sections
+      </button>
       <button
         type="button"
         onClick={() => {
@@ -1025,7 +1058,7 @@ export default function HireDesk() {
             onClick={() => setMenuOpen((v) => !v)}
             className="flex min-h-[44px] w-full items-center justify-between rounded-xl border border-[#dadce0] bg-white px-4 text-sm font-bold shadow-sm"
           >
-            <span>Menu{activeSection ? ": " + (menu.find((m) => m.key === activeSection)?.label || "") : ""}</span>
+            <span>Menu{viewing ? ": " + (menu.find((m) => m.key === viewing)?.label || "") : view === "all" ? ": all sections" : ""}</span>
             <span aria-hidden="true">{menuOpen ? "▲" : "▼"}</span>
           </button>
           {menuOpen && (
@@ -1149,6 +1182,7 @@ export default function HireDesk() {
         )}
 
         {/* Overview */}
+        <div className={vis("overview").trim()}>
         <div className="mb-3">{sectionHead("overview", "Overview", "md")}</div>
         {open.overview && (
           <>
@@ -1208,9 +1242,10 @@ export default function HireDesk() {
             </div>
           </>
         )}
+        </div>
 
         {/* Booking calendar */}
-        <section className={card + " mt-[22px] p-[22px]"}>
+        <section className={card + " mt-[22px] p-[22px]" + vis("calendar")}>
           <div className="mb-4 flex flex-wrap items-end justify-between gap-x-7 gap-y-3.5">
             <div>
               <div className="flex flex-wrap items-center gap-3">
@@ -1990,7 +2025,7 @@ export default function HireDesk() {
         )}
 
         {/* Bookings and payment status */}
-        <section className={card + " mt-[22px] p-[22px]"}>
+        <section className={card + " mt-[22px] p-[22px]" + vis("table")}>
           <div className="mb-3.5 flex flex-wrap items-end justify-between gap-x-7 gap-y-3">
             <div>
               {sectionHead("table", "Bookings and payment status")}
@@ -2094,7 +2129,7 @@ export default function HireDesk() {
         </section>
 
         {/* Payment codes */}
-        <section className={card + " mt-[22px] p-[22px]"}>
+        <section className={card + " mt-[22px] p-[22px]" + vis("payments")}>
           <div className="mb-3.5 flex flex-wrap items-end justify-between gap-x-7 gap-y-3">
             <div>
               {sectionHead("payments", "Payments")}
@@ -2230,7 +2265,7 @@ export default function HireDesk() {
 
 
         {/* Customer log */}
-        <section className={card + " mt-[22px] p-[22px]"}>
+        <section className={card + " mt-[22px] p-[22px]" + vis("customers")}>
           {sectionHead("customers", "Customer log")}
           <p className="mb-3.5 mt-1 max-w-[760px] text-sm text-[#595959]">
             Who hires from us, how often and how much. Customers are matched by mobile number. Open a customer to see
@@ -2250,7 +2285,7 @@ export default function HireDesk() {
 
         {/* Performance (owners only: Homer and James). The server checks this too. */}
         {canSeePerformance(signedIn) && (
-          <section className={card + " mt-[22px] p-[22px]"}>
+          <section className={card + " mt-[22px] p-[22px]" + vis("performance")}>
             {sectionHead("performance", "Performance")}
             <p className="mb-3.5 mt-1 max-w-[760px] text-sm text-[#595959]">
               Income, hire days and utilisation by month and by vehicle, against the 70% target. Only you and James can
@@ -2261,7 +2296,7 @@ export default function HireDesk() {
         )}
 
         {/* Vehicle records */}
-        <section className={card + " mt-[22px] p-[22px]"}>
+        <section className={card + " mt-[22px] p-[22px]" + vis("vehicles")}>
           {sectionHead("vehicles", "Vehicle records")}
           <p className="mb-3.5 mt-1 max-w-[760px] text-sm text-[#595959]">
             Make, plate, year, odometer, rates and condition notes for each vehicle, with what it is doing now. Open a
@@ -2467,9 +2502,14 @@ export default function HireDesk() {
           )}
         </section>
 
-        <section className="mt-[22px] grid gap-[22px] [grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr))]">
+        <section
+          className={
+            "mt-[22px] grid gap-[22px] [grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr))]" +
+            (view === "all" || view === "compare" || view === "schedule" ? "" : " hidden")
+          }
+        >
           {/* Paid vs awaiting */}
-          <div className={card + " p-[22px]"}>
+          <div className={card + " p-[22px]" + vis("compare")}>
             {sectionHead("compare", "Awaiting payment vs paid in full")}
             <p className="mb-3.5 mt-1 text-sm text-[#595959]">Current and upcoming hires, by whether the full amount has arrived.</p>
             {open.compare && (
@@ -2508,7 +2548,7 @@ export default function HireDesk() {
           </div>
 
           {/* Cleaning schedule */}
-          <div className={card + " p-[22px]"}>
+          <div className={card + " p-[22px]" + vis("schedule")}>
             {sectionHead("schedule", "Cleaning and workshop schedule")}
             <p className="mb-3.5 mt-1 text-sm text-[#595959]">
               Next two weeks, in date order. Change the turnaround days on the calendar to see how it shifts.
@@ -2551,7 +2591,7 @@ export default function HireDesk() {
 
         {/* Discount codes: Homer and James only */}
         {canManageDiscountCodes(signedIn) && (
-          <section className={card + " mt-[22px] p-[22px]"}>
+          <section className={card + " mt-[22px] p-[22px]" + vis("codes")}>
             {sectionHead("codes", "Discount codes")}
             <p className="mb-3.5 mt-1 max-w-[760px] text-sm text-[#595959]">
               Write a code to share with a customer. They type it in at checkout on the hire page. Each code works once.
@@ -2561,7 +2601,7 @@ export default function HireDesk() {
         )}
 
         {/* Customer reviews */}
-        <section className={card + " mt-[22px] p-[22px]"}>
+        <section className={card + " mt-[22px] p-[22px]" + vis("reviews")}>
           {sectionHead("reviews", "Customer reviews")}
           <p className="mb-3.5 mt-1 max-w-[760px] text-sm text-[#595959]">
             Reviews customers leave after their hire. Approve a review to show it on the hire page, or hide it. To ask a

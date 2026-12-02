@@ -53,3 +53,28 @@ export function mileageSummary(job: Pick<VehicleJob, "kmOut" | "kmIn" | "days">)
   const extra = Math.max(0, driven - allowance);
   return { driven, allowance, extra, charge: extra * EXTRA_KM_RATE };
 }
+
+// The Askari's gate log (Homer, 2 Dec 2026): hire cars going out and coming back, with what has been logged.
+// Customer names are shortened (first name and initial); no prices, phone numbers or payments.
+export type GateItem = {
+  bookingId: string;
+  reference: string;
+  vehicleId: string;
+  plate: string;
+  vehicle: string;
+  customer: string; // first name and initial
+  pickup: string;
+  pickTime: string;
+  returnOn: string;
+  retTime: string;
+  branch: string;
+  delivered: boolean; // our driver takes it to the customer
+  collected: boolean; // our driver brings it back
+  fuelOut: string;
+  kmOut: number | null;
+  fuelIn: string;
+  kmIn: number | null;
+  notes: string;
+  updatedBy: string;
+  odometer: number | null; // the vehicle's latest odometer reading, as a guide
+};

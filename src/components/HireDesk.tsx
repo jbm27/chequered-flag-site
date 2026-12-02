@@ -21,6 +21,7 @@ import DeskPerformance from "./DeskPerformance";
 import { canManageDiscountCodes, canSeePerformance, canUseCalendarLink } from "../lib/access";
 import DeskDocuments from "./DeskDocuments";
 import WorkshopHistory from "./WorkshopHistory";
+import GateLog from "./GateLog";
 
 // Staff desk laid out like Homer's fleet dashboard design (V1.5).
 // It only uses the data and actions the desk already had: bookings, the fleet list, staff logins,
@@ -229,7 +230,13 @@ export default function HireDesk() {
   const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(true);
 
-  const [team, setTeam] = useState<string[]>([]);
+  const [team, setTeam] = useState<{ username: string; role: string }[]>([]);
+  const [memberRole, setMemberRole] = useState<"staff" | "askari">("staff");
+  // "askari": the gate log only (GateLog). "staff": the whole desk.
+  const [role, setRole] = useState("");
+  const [showGate, setShowGate] = useState(false);
+  const [activeSection, setActiveSection] = useState<SectionKey | "">("");
+  const [menuOpen, setMenuOpen] = useState(false);
   const [memberName, setMemberName] = useState("");
   const [memberPassword, setMemberPassword] = useState("");
   const [memberPasswordAgain, setMemberPasswordAgain] = useState("");
@@ -287,6 +294,7 @@ export default function HireDesk() {
       return;
     }
     setReady(Boolean(body.ready));
+    setRole(body.authenticated ? body.role || "staff" : "");
     setSignedIn(body.authenticated ? body.username : "");
     setLoading(false);
   }
@@ -341,7 +349,7 @@ export default function HireDesk() {
       setTeamError(body.error || "The team list could not be loaded.");
       return;
     }
-    setTeam((body.team || []).map((member: { username: string }) => member.username));
+    setTeam(body.team || []);
   }
 
   useEffect(() => {
@@ -349,11 +357,34 @@ export default function HireDesk() {
   }, []);
 
   useEffect(() => {
-    if (signedIn) {
+    if (signedIn && role !== "askari") {
       loadBookings();
       loadTeam();
     }
-  }, [signedIn]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signedIn, role]);
+
+  // Left-hand menu: highlight the section being looked at.
+  useEffect(() => {
+    if (!signedIn || role === "askari") return;
+    let frame = 0;
+    const onScroll = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        let current = "";
+        document.querySelectorAll<HTMLElement>("[data-desk-section]").forEach((el) => {
+          if (el.getBoundingClientRect().top < 160) current = el.dataset.deskSection || "";
+        });
+        setActiveSection(current as SectionKey | "");
+      });
+    };
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("scroll", onScroll);
+    };
+  }, [signedIn, role]);
 
   async function signIn(event: React.FormEvent) {
     event.preventDefault();
@@ -369,12 +400,15 @@ export default function HireDesk() {
       return;
     }
     setPassword("");
+    setRole(body.role || "staff");
     setSignedIn(body.username);
   }
 
   async function signOut() {
     await fetch("/api/hire/session", { method: "DELETE" });
     setSignedIn("");
+    setRole("");
+    setShowGate(false);
     setBookings([]);
     setFleet([]);
     setSelectedId("");
@@ -396,7 +430,7 @@ export default function HireDesk() {
     const response = await fetch("/api/hire/staff/team", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: memberName, password: memberPassword }),
+      body: JSON.stringify({ username: memberName, password: memberPassword, role: memberRole }),
     });
     const body = await response.json();
     setAddingMember(false);
@@ -408,7 +442,7 @@ export default function HireDesk() {
       setTeamError(body.error || "That team member could not be added.");
       return;
     }
-    setTeam((body.team || []).map((member: { username: string }) => member.username));
+    setTeam(body.team || []);
     setMemberName("");
     setMemberPassword("");
     setMemberPasswordAgain("");
@@ -759,9 +793,89 @@ export default function HireDesk() {
     URL.revokeObjectURL(url);
   }
 
+  // Left-hand menu (Homer, 2 Dec 2026): jump to any section; it opens the section if it's closed.
+  const menu: { key: SectionKey; label: string }[] = [
+    { key: "overview", label: "Overview" },
+    { key: "calendar", label: "Booking calendar" },
+    { key: "table", label: "Bookings" },
+    { key: "payments", label: "Payments" },
+    { key: "customers", label: "Customer log" },
+    ...(canSeePerformance(signedIn) ? [{ key: "performance" as SectionKey, label: "Performance" }] : []),
+    { key: "vehicles", label: "Vehicle records" },
+    { key: "compare", label: "Paid vs awaiting" },
+    { key: "schedule", label: "Cleaning and workshop" },
+    ...(canManageDiscountCodes(signedIn) ? [{ key: "codes" as SectionKey, label: "Discount codes" }] : []),
+    { key: "reviews", label: "Customer reviews" },
+  ];
+  function goTo(key: SectionKey) {
+    setOpen((value) => ({ ...value, [key]: true }));
+    setMenuOpen(false);
+    window.setTimeout(() => document.getElementById("sec-" + key)?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+  }
+  const menuButton = (item: { key: SectionKey; label: string }) => (
+    <button
+      key={item.key}
+      type="button"
+      onClick={() => goTo(item.key)}
+      aria-current={activeSection === item.key ? "true" : undefined}
+      className={
+        "flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm " +
+        (activeSection === item.key ? "bg-[#171717] font-bold text-white" : "text-[#171717] hover:bg-[#ebebe8]")
+      }
+    >
+      <span>{item.label}</span>
+      {flags[item.key] && <span aria-label="Needs attention" className="h-2 w-2 flex-none rounded-full bg-[#d93025]" />}
+    </button>
+  );
+  const menuExtras = (
+    <>
+      <button
+        type="button"
+        onClick={() => {
+          setShowAdd(true);
+          setMenuOpen(false);
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }}
+        className="mt-2 w-full rounded-lg bg-[#171717] px-3 py-2 text-left text-sm font-bold text-white"
+      >
+        + Add booking
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          setShowGate((v) => !v);
+          setMenuOpen(false);
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }}
+        className="mt-1 w-full rounded-lg px-3 py-2 text-left text-sm text-[#171717] hover:bg-[#ebebe8]"
+      >
+        {showGate ? "Close gate log" : "Gate log (Askari view)"}
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          setShowTeam(true);
+          setMenuOpen(false);
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }}
+        className="w-full rounded-lg px-3 py-2 text-left text-sm text-[#171717] hover:bg-[#ebebe8]"
+      >
+        Team
+      </button>
+    </>
+  );
+
   // ---------- rendering ----------
   if (loading) {
     return <p className="mx-auto max-w-3xl px-5 py-16 text-sm text-[#595959]">Checking sign-in…</p>;
+  }
+
+  if (signedIn && role === "askari") {
+    return (
+      <div className="min-h-[70vh] bg-[#f7f7f5] text-[15px] text-[#171717]">
+        <GateLog username={signedIn} onSignOut={signOut} />
+      </div>
+    );
   }
 
   if (!signedIn) {
@@ -811,7 +925,7 @@ export default function HireDesk() {
   }
 
   const sectionHead = (key: SectionKey, title: string, size: "lg" | "md" = "lg") => (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+    <div id={"sec-" + key} data-desk-section={key} className="flex scroll-mt-[110px] flex-wrap items-center gap-x-4 gap-y-1.5">
       {size === "lg" ? (
         <h2 className="text-[26px] font-bold tracking-[-0.02em]">{title}</h2>
       ) : (
@@ -892,7 +1006,46 @@ export default function HireDesk() {
         </button>
       </DeskHeader>
 
-      <main className="mx-auto box-border max-w-[1280px] px-[5.5%] pb-14 pt-7">
+      <div className="mx-auto box-border flex max-w-[1520px] items-start gap-6 px-[3%]">
+      {/* Left-hand menu (wide screens) */}
+      <nav aria-label="Hire desk sections" className="sticky top-[92px] hidden w-[210px] flex-none pt-7 lg:block">
+        <div className="max-h-[calc(100vh-110px)] overflow-y-auto rounded-xl border border-[#e5e5e5] bg-white p-2">
+          <strong className="block px-3 pb-1.5 pt-1 text-xs uppercase tracking-[2px] text-[#595959]">Menu</strong>
+          {menu.map(menuButton)}
+          <div className="my-2 border-t border-[#e5e5e5]" />
+          {menuExtras}
+        </div>
+      </nav>
+      <main className="box-border min-w-0 flex-1 pb-14 pt-7 lg:pr-[2%]">
+        {/* Menu button (phones and small screens) */}
+        <div className="sticky top-[77px] z-30 -mx-1 mb-3 lg:hidden">
+          <button
+            type="button"
+            aria-expanded={menuOpen}
+            onClick={() => setMenuOpen((v) => !v)}
+            className="flex min-h-[44px] w-full items-center justify-between rounded-xl border border-[#dadce0] bg-white px-4 text-sm font-bold shadow-sm"
+          >
+            <span>Menu{activeSection ? ": " + (menu.find((m) => m.key === activeSection)?.label || "") : ""}</span>
+            <span aria-hidden="true">{menuOpen ? "▲" : "▼"}</span>
+          </button>
+          {menuOpen && (
+            <div className="mt-1 max-h-[60vh] overflow-y-auto rounded-xl border border-[#dadce0] bg-white p-2 shadow-lg">
+              {menu.map(menuButton)}
+              <div className="my-2 border-t border-[#e5e5e5]" />
+              {menuExtras}
+            </div>
+          )}
+        </div>
+        {showGate && (
+          <section className={card + " mb-[22px] overflow-hidden"}>
+            <div className="flex justify-end px-4 pt-3">
+              <button type="button" onClick={() => setShowGate(false)} className={btnLight}>
+                Close gate log
+              </button>
+            </div>
+            <GateLog username={signedIn} />
+          </section>
+        )}
         <p className="mb-[18px] rounded-lg bg-[#e8f0fe] px-3.5 py-2.5 text-sm text-[#174ea6]">
           Confirm a booking only after the full amount is on the M-Pesa or bank statement. Prep and cleaning days are a
           planning guide; only the hire dates hold a vehicle.
@@ -919,7 +1072,9 @@ export default function HireDesk() {
               <div>
                 <h2 className="text-[22px] font-bold tracking-[-0.02em]">Team</h2>
                 <p className="mt-1 text-sm text-[#595959]">
-                  Add a username for someone else. They sign in on this same page and can confirm payments.
+                  Add a username for someone else. They sign in on this same page. Desk staff see the whole desk and can
+                  confirm payments. An Askari login only sees the gate log: the hire cars going out and coming back, to
+                  write down their mileage and fuel. It can't see prices, customers&apos; contact details or payments.
                 </p>
               </div>
               <button type="button" onClick={() => setShowTeam(false)} className={btnLight}>
@@ -928,10 +1083,11 @@ export default function HireDesk() {
             </div>
             {team.length > 0 && (
               <ul className="mt-3 flex flex-wrap gap-2">
-                {team.map((name) => (
-                  <li key={name} className="rounded-full border border-[#dadce0] px-3 py-1 text-sm">
-                    {name}
-                    {name === signedIn ? " (you)" : ""}
+                {team.map((member) => (
+                  <li key={member.username} className="rounded-full border border-[#dadce0] px-3 py-1 text-sm">
+                    {member.username}
+                    {member.username === signedIn ? " (you)" : ""}
+                    {member.role === "askari" && <span className="ml-1 font-bold text-[#174ea6]">· Askari, gate log only</span>}
                   </li>
                 ))}
               </ul>
@@ -961,6 +1117,19 @@ export default function HireDesk() {
                   className={input}
                 />
               </label>
+              <fieldset className="sm:col-span-3">
+                <legend className="mb-1.5 text-[13px] text-[#595959]">What they can see</legend>
+                <div className="flex flex-wrap gap-x-5 gap-y-1.5 text-sm">
+                  <label className="flex items-center gap-2">
+                    <input type="radio" name="memberRole" checked={memberRole === "staff"} onChange={() => setMemberRole("staff")} className="h-4 w-4" />
+                    Desk staff (the whole hire desk)
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <input type="radio" name="memberRole" checked={memberRole === "askari"} onChange={() => setMemberRole("askari")} className="h-4 w-4" />
+                    Askari (gate log only: mileage and fuel)
+                  </label>
+                </div>
+              </fieldset>
               <div className="sm:col-span-3">
                 <p className="text-[13px] text-[#595959]">
                   3 to 40 characters: letters, numbers, dots, underscores, or hyphens. Password at least 8 characters.
@@ -2404,6 +2573,7 @@ export default function HireDesk() {
           </div>
         </section>
       </main>
+      </div>
       {hover && <HoverCard hover={hover} booking={bookings.find((b) => b.id === hover.id) || null} fleetById={fleetById} today={today} />}
     </div>
   );

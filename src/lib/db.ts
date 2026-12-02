@@ -14,7 +14,7 @@ import {
   type StoredDocuments,
 } from "./documents";
 import { VEHICLE_RECORDS } from "./vehicleRecords";
-import { FUEL_LEVELS, type VehicleJob } from "./vehicleJobs";
+import { FUEL_LEVELS, type GateItem, type VehicleJob } from "./vehicleJobs";
 import type { CalendarBooking } from "./ics";
 import { canUseCalendarLink } from "./access";
 import {
@@ -199,6 +199,9 @@ async function setup() {
     );
     -- Payments recorded on the desk (code, amount, who, when), used to spot a code used twice.
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS payment_log jsonb NOT NULL DEFAULT '[]'::jsonb;
+    -- Desk logins have a role (Homer, 2 Dec 2026): 'staff' (the whole hire desk) or 'askari' (the gate log only:
+    -- mileage and fuel when hire cars go out and come back). Every desk feature refuses an askari login.
+    ALTER TABLE staff_users ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'staff';
     -- Who set the price by hand on the desk (Edit → Price). '' means the standard price (days × daily rate).
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS price_set_by text NOT NULL DEFAULT '';
     CREATE INDEX IF NOT EXISTS bookings_vehicle_status_idx ON bookings (vehicle_id, status);
@@ -2340,6 +2343,104 @@ export async function saveVehicleJob(
   return { ok: true, reference: row.reference, odometer: odometer ? newest : null };
 }
 
+// ---------- The Askari's gate log ----------
+
+// Hire cars going out or coming back from 3 days ago to tomorrow, and those out now, with what's been logged.
+export async function gateList(): Promise<{ today: string; items: GateItem[] }> {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const today = todayNairobi();
+  const result = await db.query<{
+    id: string; reference: string; vehicle_id: string; customer_name: string; pickup_on: string; pickup_time: string;
+    return_on: string; return_time: string; pickup_location: string; delivery_mode: string;
+    fuel_out: string | null; km_out: number | null; fuel_in: string | null; km_in: number | null; notes: string | null;
+    updated_by: string | null; odometer_km: number | null;
+  }>(
+    `SELECT b.id::text, b.reference, b.vehicle_id, b.customer_name, b.pickup_on::text, b.pickup_time, b.return_on::text,
+            b.return_time, b.pickup_location, b.delivery_mode,
+            l.fuel_out, l.km_out, l.fuel_in, l.km_in, l.notes, l.updated_by, r.odometer_km
+     FROM bookings b
+     LEFT JOIN vehicle_job_logs l ON l.booking_id = b.id AND l.vehicle_id = b.vehicle_id
+     LEFT JOIN vehicle_records r ON r.vehicle_id = b.vehicle_id
+     WHERE b.status IN ('pending', 'confirmed') AND b.vehicle_id IS NOT NULL
+       AND (b.pickup_on BETWEEN $1::date - 3 AND $1::date + 1
+            OR b.return_on BETWEEN $1::date - 3 AND $1::date + 1
+            OR (b.pickup_on < $1::date AND b.return_on > $1::date))
+     ORDER BY b.pickup_on, b.pickup_time`,
+    [today],
+  );
+  return {
+    today,
+    items: result.rows.map((row) => {
+      const vehicle = vehicleById(row.vehicle_id);
+      return {
+        bookingId: row.id,
+        reference: row.reference,
+        vehicleId: row.vehicle_id,
+        plate: vehicle?.plate || "",
+        vehicle: vehicle ? vehicle.model : "",
+        customer: firstNameAndInitial(row.customer_name),
+        pickup: row.pickup_on,
+        pickTime: row.pickup_time,
+        returnOn: row.return_on,
+        retTime: row.return_time,
+        branch: row.pickup_location,
+        delivered: row.delivery_mode === "deliver" || row.delivery_mode === "both",
+        collected: row.delivery_mode === "both" || row.delivery_mode === "collect",
+        fuelOut: row.fuel_out || "",
+        kmOut: row.km_out === null ? null : Number(row.km_out),
+        fuelIn: row.fuel_in || "",
+        kmIn: row.km_in === null ? null : Number(row.km_in),
+        notes: row.notes || "",
+        updatedBy: row.updated_by || "",
+        odometer: row.odometer_km === null ? null : Number(row.odometer_km),
+      };
+    }),
+  };
+}
+
+// The Askari logs a car going out ("out") or coming back ("in"): mileage and fuel, and an optional note, which is
+// added to the job's notes with a label. Saved into the vehicle's Past jobs, so the desk sees it straight away.
+export async function saveGateLog(raw: { bookingId?: unknown; stage?: unknown; km?: unknown; fuel?: unknown; note?: unknown }, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const bookingId = String(raw.bookingId ?? "");
+  const stage = raw.stage === "in" ? "in" : raw.stage === "out" ? "out" : "";
+  if (!stage) throw staffError("Choose going out or coming back.", 400);
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That hire was not found.", 404);
+  if (!String(raw.km ?? "").trim()) throw staffError("Enter the mileage on the dashboard.", 400);
+  if (!String(raw.fuel ?? "").trim()) throw staffError("Choose the fuel level.", 400);
+  const current = await db.query<{
+    vehicle_id: string | null; status: string; fuel_out: string | null; km_out: number | null; fuel_in: string | null;
+    km_in: number | null; notes: string | null;
+  }>(
+    `SELECT b.vehicle_id, b.status, l.fuel_out, l.km_out, l.fuel_in, l.km_in, l.notes
+     FROM bookings b LEFT JOIN vehicle_job_logs l ON l.booking_id = b.id AND l.vehicle_id = b.vehicle_id
+     WHERE b.id = $1`,
+    [bookingId],
+  );
+  const row = current.rows[0];
+  if (!row || !row.vehicle_id || (row.status !== "pending" && row.status !== "confirmed")) throw staffError("That hire was not found.", 404);
+  const note = String(raw.note ?? "").replace(/\r/g, "").trim().slice(0, 500);
+  const notes = [row.notes || "", note ? "Gate (" + (stage === "out" ? "going out" : "coming back") + ", " + by.slice(0, 60) + "): " + note : ""]
+    .filter(Boolean)
+    .join("\n");
+  return saveVehicleJob(
+    {
+      bookingId,
+      vehicleId: row.vehicle_id,
+      fuelOut: stage === "out" ? raw.fuel : row.fuel_out || "",
+      kmOut: stage === "out" ? raw.km : row.km_out ?? "",
+      fuelIn: stage === "in" ? raw.fuel : row.fuel_in || "",
+      kmIn: stage === "in" ? raw.km : row.km_in ?? "",
+      notes,
+    },
+    by,
+  );
+}
+
 // Staff only: the licence photos, drivers and signature saved with a booking.
 // Staff add or change drivers and licence photos on the desk ("Drivers and licences" in Edit).
 // raw.drivers: up to MAX_DRIVERS of { name, phone, photo?: DocImage, keep?: index of a driver already saved
@@ -2454,18 +2555,19 @@ export async function listStaff() {
   await ensureReady();
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
-  const result = await db.query<{ username: string }>("SELECT username FROM staff_users ORDER BY username");
-  return result.rows.map((row) => ({ username: row.username }));
+  const result = await db.query<{ username: string; role: string }>("SELECT username, role FROM staff_users ORDER BY username");
+  return result.rows.map((row) => ({ username: row.username, role: row.role === "askari" ? "askari" : "staff" }));
 }
 
-export async function createStaff(username: string, password: string) {
+export async function createStaff(username: string, password: string, roleRaw: unknown = "staff") {
   await ensureReady();
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
   const name = checkedStaffCredentials(username, password);
+  const role = roleRaw === "askari" ? "askari" : "staff";
   const { salt, hash } = hashPassword(password);
   try {
-    await db.query("INSERT INTO staff_users (username, password_hash, salt) VALUES ($1, $2, $3)", [name, hash, salt]);
+    await db.query("INSERT INTO staff_users (username, password_hash, salt, role) VALUES ($1, $2, $3, $4)", [name, hash, salt, role]);
   } catch (error) {
     if ((error as { code?: string }).code === "23505") {
       const taken = new Error("That username is already in use.");
@@ -2498,8 +2600,8 @@ export async function loginStaff(username: string, password: string) {
     (error as Error & { status?: number }).status = 429;
     throw error;
   }
-  const found = await db.query<{ id: number; password_hash: string; salt: string }>(
-    "SELECT id, password_hash, salt FROM staff_users WHERE username = $1",
+  const found = await db.query<{ id: number; password_hash: string; salt: string; role: string }>(
+    "SELECT id, password_hash, salt, role FROM staff_users WHERE username = $1",
     [name],
   );
   const row = found.rows[0];
@@ -2520,22 +2622,31 @@ export async function loginStaff(username: string, password: string) {
     row.id,
     expires.toISOString(),
   ]);
-  return { token, username: name, maxAge: SESSION_DAYS * 86400 };
+  return { token, username: name, role: row.role === "askari" ? "askari" : "staff", maxAge: SESSION_DAYS * 86400 };
 }
 
-export async function staffFromToken(token: string | undefined) {
+// Who is signed in, with their role ('staff' or 'askari'). Only the session check and the gate log use this.
+export async function deskUserFromToken(token: string | undefined): Promise<{ username: string; role: "staff" | "askari" } | null> {
   if (!token) return null;
   await ensureReady();
   const db = pool();
   if (!db) return null;
-  const result = await db.query<{ username: string }>(
-    `SELECT u.username
+  const result = await db.query<{ username: string; role: string }>(
+    `SELECT u.username, u.role
      FROM staff_sessions s
      JOIN staff_users u ON u.id = s.staff_id
      WHERE s.token_hash = $1 AND s.expires_at > now()`,
     [tokenHash(token)],
   );
-  return result.rows[0] || null;
+  const row = result.rows[0];
+  return row ? { username: row.username, role: row.role === "askari" ? "askari" : "staff" } : null;
+}
+
+// A signed-in desk staff member. An askari login gets null here, so every desk feature (bookings, payments,
+// customers, prices, vehicle records, the team…) refuses it; the askari only has the gate log.
+export async function staffFromToken(token: string | undefined) {
+  const user = await deskUserFromToken(token);
+  return user && user.role === "staff" ? { username: user.username } : null;
 }
 
 export async function logoutStaff(token: string | undefined) {

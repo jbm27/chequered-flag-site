@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 import { mpesaCodeHint } from "../lib/payments";
 import DeskDrivers, { driversPayload, driversProblem, type DriverRow } from "./DeskDrivers";
+import PinPicker from "./PinPicker";
 import {
   dayNumber,
   exclusiveEnd,
@@ -10,10 +11,14 @@ import {
   HOURS,
   hireDays,
   hoursReason,
+  deskDeliveryQuote,
   ksh,
   outOfHours,
   PICKUP_LOCATIONS,
+  pinsFromDetail,
+  type Pin,
   type StaffBooking,
+  type VehicleCategory,
 } from "../lib/hire";
 
 // Staff form for correcting a booking that is already on the desk (Edit button in the booking panel).
@@ -26,6 +31,7 @@ type FleetRow = {
   modelId?: string;
   rate?: number;
   addon?: number;
+  category?: string;
 };
 
 const input = "h-10 w-full min-w-0 rounded-lg border border-[#c8c8c8] bg-white px-3 text-sm text-[#171717]";
@@ -80,10 +86,11 @@ export default function DeskEditBooking({
   onClose: () => void;
 }) {
   const models = useMemo(() => {
-    const seen = new Map<string, { id: string; name: string; rate: number; addon: number; ids: string[] }>();
+    const seen = new Map<string, { id: string; name: string; rate: number; addon: number; category: VehicleCategory; ids: string[] }>();
     for (const vehicle of fleet) {
       const id = vehicle.modelId || vehicle.model;
-      const entry = seen.get(id) || { id, name: vehicle.model, rate: vehicle.rate || 0, addon: vehicle.addon || 0, ids: [] };
+      const category = (vehicle.category === "suv" || vehicle.category === "4x4" ? vehicle.category : "saloon") as VehicleCategory;
+      const entry = seen.get(id) || { id, name: vehicle.model, rate: vehicle.rate || 0, addon: vehicle.addon || 0, category, ids: [] };
       entry.ids.push(vehicle.id);
       seen.set(id, entry);
     }
@@ -114,6 +121,13 @@ export default function DeskEditBooking({
   const [pickupAddress, setPickupAddress] = useState(start.pickup);
   const [returnMode, setReturnMode] = useState<"branch" | "address">(start.back ? "address" : "branch");
   const [returnAddress, setReturnAddress] = useState(start.back);
+  // Map pins: the website booking's pins to start with; searched or dropped on the map when the places change.
+  const savedPins = pinsFromDetail(booking.deliveryDetail);
+  const [pickupPin, setPickupPin] = useState<Pin | null>(mode === "deliver" || mode === "both" ? savedPins.delivery : null);
+  const [returnPin, setReturnPin] = useState<Pin | null>(
+    mode === "both" ? savedPins.collection || savedPins.delivery : mode === "collect" ? savedPins.collection : null,
+  );
+  const [feeTouched, setFeeTouched] = useState(false);
   const usesAddress = placeEditing ? pickupMode === "address" || returnMode === "address" : mode !== "none";
   const delivered = mode !== "none";
   const feeEditable = !isQuote && (placeEditing ? usesAddress : delivered && booking.deliveryFee !== null);
@@ -154,10 +168,28 @@ export default function DeskEditBooking({
   const standardCover = !model || !insure ? 0 : keepStored && booking.insuranceTotal > 0 ? booking.insuranceTotal : days * model.addon;
   const hireTotal = !isQuote && hireTouched ? whole(hireText) ?? 0 : standardHire;
   const coverTotal = !insure ? 0 : !isQuote && coverTouched ? whole(coverText) ?? 0 : standardCover;
-  const fee = feeEditable ? whole(deliveryFee) ?? 0 : usesAddress ? booking.deliveryFee || 0 : 0;
+  // Delivery and collection priced as the website does, from the map pins and the vehicle class. Kept as booked
+  // when nothing that affects it changes (same places, same vehicle class).
+  const needsDelivery = placeEditing ? pickupMode === "address" : mode === "deliver" || mode === "both";
+  const needsCollection = placeEditing ? returnMode === "address" : mode === "both" || mode === "collect";
+  const startCategory = models.find((item) => item.name === booking.model)?.category;
+  const sameDeliveryPrice = !placeEditing && model?.category === startCategory;
+  const quote =
+    model && (needsDelivery || needsCollection)
+      ? deskDeliveryQuote(model.category, needsDelivery ? pickupPin : false, needsCollection ? returnPin : false)
+      : null;
+  const standardFee: number | null = !(needsDelivery || needsCollection)
+    ? 0
+    : sameDeliveryPrice
+      ? booking.deliveryFee
+      : quote && quote.complete
+        ? quote.fee
+        : null;
+  const feeShown = feeTouched || standardFee === null ? deliveryFee : String(standardFee);
+  const fee = feeEditable ? whole(feeShown) ?? 0 : usesAddress ? booking.deliveryFee || 0 : 0;
   const discount = booking.discount || 0; // kept when the booking is edited; change it with Discount on the card
   const total = Math.max(0, hireTotal + coverTotal + fee - discount);
-  const handPriced = hireTotal !== standardHire || coverTotal !== standardCover;
+  const handPriced = hireTotal !== standardHire || coverTotal !== standardCover || (feeEditable && standardFee !== null && fee !== standardFee);
   const paidText = paidSoFar.replace(/,/g, "").trim();
   const paidAmount = /^\d+$/.test(paidText) ? Number(paidText) : 0;
   const unpricedDelivery = !placeEditing && (booking.deliveryManual || (delivered && booking.deliveryFee === null));
@@ -181,8 +213,8 @@ export default function DeskEditBooking({
     if (!validDates) return setError("Choose valid dates.");
     if (!isQuote && hireTouched && whole(hireText) === null) return setError("Enter the hire charge as a whole number of shillings.");
     if (!isQuote && insure && coverTouched && whole(coverText) === null) return setError("Enter the waiver charge as a whole number of shillings.");
-    if (feeEditable && placeEditing && usesAddress && whole(deliveryFee) === null) {
-      return setError("Enter the delivery and collection charge (0 if it's free).");
+    if (feeEditable && placeEditing && usesAddress && whole(feeShown) === null) {
+      return setError("Find the address on the map to work out the delivery charge, or type the charge (0 if it's free).");
     }
     if (placeEditing && pickupMode === "address" && pickupAddress.trim().length < 3) return setError("Enter the delivery address.");
     if (placeEditing && returnMode === "address" && returnAddress.trim().length < 3) return setError("Enter the collection address.");
@@ -217,7 +249,7 @@ export default function DeskEditBooking({
           oohNote,
           mpesaCode,
           staffNote,
-          deliveryFee: feeEditable ? deliveryFee : undefined,
+          deliveryFee: feeEditable ? feeShown : undefined,
           amountPaid: paidText || "0",
           hireTotal: !isQuote && hireTouched ? String(hireTotal) : "",
           insuranceTotal: !isQuote && insure && coverTouched ? String(coverTotal) : "",
@@ -225,8 +257,10 @@ export default function DeskEditBooking({
             ? {
                 pickupMode,
                 pickupAddress: pickupMode === "address" ? pickupAddress : "",
+                pickupPin: pickupMode === "address" ? pickupPin : null,
                 returnMode,
                 returnAddress: returnMode === "address" ? returnAddress : "",
+                returnPin: returnMode === "address" ? returnPin : null,
               }
             : undefined,
         }),
@@ -390,10 +424,10 @@ export default function DeskEditBooking({
           <div className="mt-3 grid gap-3.5 [grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr))]">
             {(
               [
-                ["Pick-up", pickupMode, setPickupMode, pickupAddress, setPickupAddress, "Collect from the " + location + " branch", "Deliver to an address", "ebPickAddr", "Delivery address"],
-                ["Drop-off", returnMode, setReturnMode, returnAddress, setReturnAddress, "Return to the " + location + " branch", "Collect from an address", "ebRetAddr", "Collection address"],
+                ["Pick-up", pickupMode, setPickupMode, pickupAddress, setPickupAddress, "Collect from the " + location + " branch", "Deliver to an address", "ebPickAddr", "Delivery address", pickupPin, setPickupPin, "ebd"],
+                ["Drop-off", returnMode, setReturnMode, returnAddress, setReturnAddress, "Return to the " + location + " branch", "Collect from an address", "ebRetAddr", "Collection address", returnPin, setReturnPin, "ebc"],
               ] as const
-            ).map(([title, value, setValue, addr, setAddr, branchText, addressText, id, addrLabel]) => (
+            ).map(([title, value, setValue, addr, setAddr, branchText, addressText, id, addrLabel, pin, setPin, pinId]) => (
               <fieldset key={title} className="min-w-0">
                 <legend className={label}>{title}</legend>
                 <label className="flex items-center gap-2 text-sm">
@@ -410,6 +444,19 @@ export default function DeskEditBooking({
                       {addrLabel}
                     </label>
                     <input id={id} value={addr} onChange={(e) => setAddr(e.target.value)} placeholder="e.g. Westlands, Mpaka Road, Apartment 4B" className={input} />
+                    <div className="mt-2 rounded-lg border border-[#e5e5e5] bg-white p-2.5">
+                      <PinPicker
+                        idPrefix={pinId}
+                        searchLabel={"Find the " + addrLabel.toLowerCase() + " on the map (works out the charge)"}
+                        placeholder="Address, area or landmark, e.g. Village Market, Gigiri"
+                        pin={pin}
+                        onChange={(point, name) => {
+                          setPin(point);
+                          setAddr(name);
+                          setFeeTouched(false);
+                        }}
+                      />
+                    </div>
                   </div>
                 )}
               </fieldset>
@@ -441,6 +488,7 @@ export default function DeskEditBooking({
               onClick={() => {
                 setHireTouched(false);
                 setCoverTouched(false);
+                setFeeTouched(false);
                 setTotalDraft(null);
               }}
               className={btnLight}
@@ -494,7 +542,17 @@ export default function DeskEditBooking({
                 <label htmlFor="ebFee" className={label}>
                   Delivery and collection (KSh)
                 </label>
-                <input id="ebFee" inputMode="numeric" value={deliveryFee} onChange={(e) => setDeliveryFee(e.target.value)} placeholder="0 if free" className={input} />
+                <input
+                  id="ebFee"
+                  inputMode="numeric"
+                  value={feeShown}
+                  onChange={(e) => {
+                    setFeeTouched(true);
+                    setDeliveryFee(e.target.value);
+                  }}
+                  placeholder="0 if free"
+                  className={input}
+                />
               </div>
             )}
             {discount > 0 && (
@@ -524,6 +582,13 @@ export default function DeskEditBooking({
               />
             </div>
           </div>
+        )}
+        {!isQuote && feeEditable && quote && !sameDeliveryPrice && (
+          <p className={"mt-2 text-xs " + (quote.complete ? "text-[#3f3f3f]" : "font-bold text-[#7a3e00]")}>
+            {quote.complete
+              ? "Delivery charge worked out as on the website: " + quote.breakdown + ". Total " + ksh(quote.fee) + "."
+              : "Find each address on the map to work out the delivery charge as on the website, or type the charge."}
+          </p>
         )}
         {!isQuote && handPriced && (
           <p className="mt-2 text-xs font-bold text-[#7a3e00]">Price set by hand. It stays as typed if you change the dates or model.</p>

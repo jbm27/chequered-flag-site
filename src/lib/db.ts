@@ -39,6 +39,7 @@ import {
   type PaymentEntry,
   type StaffBooking,
   ksh,
+  deskDeliveryQuote,
 } from "./hire";
 
 const SESSION_DAYS = 14;
@@ -1110,7 +1111,14 @@ export type BookingEdit = {
   hireTotal?: unknown;
   insuranceTotal?: unknown;
   // Pick-up and drop-off changed on the desk. Missing: the booking keeps its current places (and any map pins).
-  place?: { pickupMode?: unknown; pickupAddress?: unknown; returnMode?: unknown; returnAddress?: unknown };
+  place?: {
+    pickupMode?: unknown;
+    pickupAddress?: unknown;
+    pickupPin?: unknown;
+    returnMode?: unknown;
+    returnAddress?: unknown;
+    returnPin?: unknown;
+  };
 };
 
 // The pick-up and drop-off wording for a booking whose places were set on the desk.
@@ -1201,6 +1209,9 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
     if (pickup < today && pickup !== row.pickup_on) throw staffError("The pick-up date cannot be moved into the past.", 400);
 
     // Pick-up and drop-off places changed on the desk (not on a delivery quote: hold it first).
+    let pickupPinValue: { lat: number; lng: number } | null = null;
+    let returnPinValue: { lat: number; lng: number } | null = null;
+    let placeQuote: ReturnType<typeof deskDeliveryQuote> | null = null;
     let deliveryMode = row.delivery_mode;
     let deliverySummary = row.delivery_summary;
     let deliveryDetailText = row.delivery_detail || "";
@@ -1215,16 +1226,34 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
       };
       const pickupAddress = address(raw.place.pickupMode, raw.place.pickupAddress, "delivery");
       const returnAddress = address(raw.place.returnMode, raw.place.returnAddress, "collection");
+      // Map pins (from the same address search and map as the website), inside Kenya's rough bounds.
+      const pinOf = (value: unknown) => {
+        const v = (value || {}) as { lat?: unknown; lng?: unknown };
+        const lat = Number(v.lat);
+        const lng = Number(v.lng);
+        return Number.isFinite(lat) && Number.isFinite(lng) && lat > -5.5 && lat < 5.5 && lng > 33 && lng < 42.5 ? { lat, lng } : null;
+      };
+      pickupPinValue = pickupAddress ? pinOf(raw.place.pickupPin) : null;
+      returnPinValue = returnAddress ? pinOf(raw.place.returnPin) : null;
       const places = deskPlaces(location, pickupAddress, returnAddress);
       deliveryMode = places.mode;
       deliverySummary = places.summary;
       deliveryManual = false;
+      placeQuote =
+        places.mode === "none"
+          ? null
+          : deskDeliveryQuote(model.category, pickupAddress ? pickupPinValue : false, returnAddress ? returnPinValue : false);
+      const pinText = (label: string, pin: { lat: number; lng: number } | null) =>
+        pin ? "\n" + label + ": " + pin.lat.toFixed(5) + ", " + pin.lng.toFixed(5) : "";
       deliveryDetailText =
         places.mode === "none"
           ? ""
           : "Set on the desk by " + editedBy.slice(0, 60) + " on " + todayNairobi() + "." +
             (pickupAddress ? "\nDelivery to: " + pickupAddress : "") +
-            (returnAddress ? "\nCollection from: " + returnAddress : "");
+            pinText("Pin", pickupPinValue) +
+            (returnAddress ? "\nCollection from: " + returnAddress : "") +
+            pinText("Collection pin", returnPinValue) +
+            (placeQuote && placeQuote.complete ? "\n" + placeQuote.breakdown : "");
     } else if (row.delivery_mode === "none") {
       deliverySummary = "Collect at " + location;
     } else if (row.delivery_mode === "deliver" && / You return it to /.test(row.delivery_summary)) {
@@ -1241,8 +1270,12 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
       if (parsed === null) throw staffError("Enter the delivery charge as a whole number of shillings.", 400);
       fee = parsed;
     }
+    // No charge typed for new places with map pins: the website's price for them.
+    if (raw.place && deliveryMode !== "none" && (raw.deliveryFee === undefined || raw.deliveryFee === "") && placeQuote?.complete) {
+      fee = placeQuote.fee;
+    }
     if (raw.place && deliveryMode !== "none" && fee === null) {
-      throw staffError("Enter the delivery and collection charge (0 if it's free).", 400);
+      throw staffError("Find the address on the map to work out the delivery charge, or type the charge (0 if it's free).", 400);
     }
 
     let vehicleId: string | null = row.vehicle_id;
@@ -1301,7 +1334,8 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
     };
     const hireTotal = typed(raw.hireTotal, "hire charge") ?? standardHire;
     const insuranceTotal = raw.insure ? typed(raw.insuranceTotal, "waiver charge") ?? standardCover : 0;
-    const priceSetBy = hireTotal !== standardHire || insuranceTotal !== standardCover ? editedBy.slice(0, 60) : "";
+    const feeByHand = Boolean(placeQuote?.complete && fee !== null && fee !== placeQuote.fee);
+    const priceSetBy = hireTotal !== standardHire || insuranceTotal !== standardCover || feeByHand ? editedBy.slice(0, 60) : "";
     const dailyRate = hireTotal === standardHire ? model.rate : Math.round(hireTotal / Math.max(1, days));
     const discount = Number(row.discount || 0);
     if (discount > hireTotal + insuranceTotal + (fee || 0)) {

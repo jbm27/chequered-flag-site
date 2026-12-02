@@ -295,6 +295,41 @@ export function deliveryCharge(km: number, category: VehicleCategory, trips: num
   return { chargedKm, rate, perTrip, fee: perTrip * trips };
 }
 
+// Delivery and collection priced on the desk exactly as on the website (Homer, 2 Dec 2026): each trip from its own
+// map pin, straight-line km from the workshop, the first DELIVERY.freeKm free, then the rate for the vehicle class.
+// A trip whose address has no pin can't be measured: complete is false and the charge has to be typed.
+export type Pin = { lat: number; lng: number };
+export function deskDeliveryQuote(category: VehicleCategory, delivery: Pin | null | false, collection: Pin | null | false) {
+  // false: that trip isn't needed (picked up or returned at the branch).
+  const parts: string[] = [];
+  let fee = 0;
+  let complete = true;
+  const leg = (label: string, pin: Pin | null | false) => {
+    if (pin === false) return;
+    if (!pin) {
+      complete = false;
+      parts.push(label + ": no map pin");
+      return;
+    }
+    const km = straightKm(pin.lat, pin.lng);
+    const c = deliveryCharge(km, category, 1);
+    fee += c.fee;
+    parts.push(label + " about " + km + " km: " + (c.fee ? c.chargedKm + " km over " + DELIVERY.freeKm + " km × " + ksh(c.rate) + " = " + ksh(c.fee) : "free"));
+  };
+  leg("Delivery", delivery);
+  leg("Collection", collection);
+  return { fee, complete, breakdown: parts.join(". ") };
+}
+
+// The map pins in a booking's delivery details ("Pin: -1.2, 36.7" and "Collection pin: …", as saved by the website).
+export function pinsFromDetail(detail: string) {
+  const read = (label: string) => {
+    const m = new RegExp("(?:^|\\n)" + label + ": (-?\\d+\\.\\d+), (-?\\d+\\.\\d+)").exec(detail || "");
+    return m ? { lat: Number(m[1]), lng: Number(m[2]) } : null;
+  };
+  return { delivery: read("Pin"), collection: read("Collection pin") };
+}
+
 export function placeById(id: string) {
   return PLACES.find((place) => place.id === id) || null;
 }

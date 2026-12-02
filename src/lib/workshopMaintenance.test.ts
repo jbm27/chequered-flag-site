@@ -3,7 +3,14 @@ import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { WorkshopHistoryBody } from "../components/WorkshopHistory";
-import { interpretWorkshopResponse, maintenanceForPlate, type WorkshopHistory } from "./workshopMaintenance";
+import {
+  interpretWorkshopResponse,
+  invoiceTotalInPeriod,
+  maintenanceForPlate,
+  summarisePlateCosts,
+  type WorkshopHistory,
+  type WorkshopJob,
+} from "./workshopMaintenance";
 
 const SECRET = "fleet-test-secret-not-for-logs";
 
@@ -210,4 +217,62 @@ test("an empty fleet key never calls the workshop", async () => {
     else process.env.HIRE_FLEET_API_KEY = previous;
     global.fetch = originalFetch;
   }
+});
+
+function job(partial: Partial<WorkshopJob>): WorkshopJob {
+  return {
+    jobNumber: "J1",
+    status: "completed",
+    description: null,
+    dateIn: null,
+    dateOut: null,
+    odometerIn: null,
+    odometerOut: null,
+    work: [],
+    invoiceNumber: "INV-1",
+    invoiceTotal: null,
+    ...partial,
+  };
+}
+
+test("maintenance cost uses the workshop invoice on the day the job left", () => {
+  const history: WorkshopHistory = {
+    state: "record",
+    nextService: { km: null, date: null },
+    jobs: [
+      job({ dateIn: "2026-11-01 09:00:00", dateOut: "2026-11-03 16:00:00", invoiceTotal: 18500.46 }),
+      job({ jobNumber: "J2", dateIn: "2026-12-01 09:00:00", dateOut: null, invoiceTotal: 500 }),
+      job({ jobNumber: "J3", dateIn: "2026-10-01 09:00:00", dateOut: "2026-10-02 16:00:00", invoiceTotal: 9000 }),
+      job({ jobNumber: "J4", dateIn: "2026-11-20 09:00:00", dateOut: "2026-11-21 16:00:00", invoiceTotal: null }),
+    ],
+  };
+  assert.deepEqual(invoiceTotalInPeriod(history, "2026-11-01", "2026-11-30"), { total: 18500.46, invoices: 1 });
+  assert.deepEqual(invoiceTotalInPeriod(history, "2026-12-01", "2026-12-01"), { total: 500, invoices: 1 });
+  assert.deepEqual(invoiceTotalInPeriod({ state: "none" }, "2026-11-01", "2026-11-30"), { total: 0, invoices: 0 });
+  assert.equal(invoiceTotalInPeriod({ state: "unavailable" }, "2026-11-01", "2026-11-30"), null);
+});
+
+test("each car keeps its own maintenance cost when another lookup fails", () => {
+  const cost = summarisePlateCosts(
+    ["KCF 426V", "KAU 675F"],
+    [
+      { total: 18500.46, invoices: 1 },
+      null,
+    ],
+  );
+  assert.equal(cost.state, "unavailable");
+  assert.equal(cost.total, null);
+  assert.deepEqual(cost.byPlate["KCF 426V"], { total: 18500.46, invoices: 1 });
+  assert.equal(cost.byPlate["KAU 675F"], null);
+
+  const complete = summarisePlateCosts(
+    ["KCF 426V", "KAU 675F"],
+    [
+      { total: 18500.46, invoices: 1 },
+      { total: 500, invoices: 1 },
+    ],
+  );
+  assert.equal(complete.state, "ok");
+  assert.equal(complete.total, 19000.46);
+  assert.equal(complete.invoices, 2);
 });

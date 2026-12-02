@@ -1,6 +1,8 @@
 // Server-only. The hire desk reads workshop history; it does not store a second copy.
 // HIRE_FLEET_API_KEY is read here and sent only to the workshop. Never log it or the Authorization header.
 
+import { FLEET } from "./fleet";
+
 const WORKSHOP_MAINTENANCE_URL =
   "https://workshopmanagementproductiona8e5.up.railway.app/api/fleet/maintenance";
 const CACHE_MS = 5 * 60 * 1000;
@@ -205,4 +207,75 @@ export async function maintenanceForPlate(plate: string): Promise<WorkshopHistor
 
   inflight().set(stored, request);
   return request;
+}
+
+// A job is counted on the day it left the workshop, or the day it came in if it has not left.
+export function jobCostDate(job: WorkshopJob) {
+  const raw = job.dateOut || job.dateIn || "";
+  const day = raw.slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : null;
+}
+
+export function invoiceTotalInPeriod(
+  history: WorkshopHistory,
+  from: string,
+  to: string,
+): { total: number; invoices: number } | null {
+  if (history.state === "unavailable") return null;
+  const jobs = history.state === "record" ? history.jobs : [];
+  let total = 0;
+  let invoices = 0;
+  for (const job of jobs) {
+    const day = jobCostDate(job);
+    if (!day || day < from || day > to || job.invoiceTotal == null) continue;
+    total += job.invoiceTotal;
+    invoices += 1;
+  }
+  return { total: Math.round(total * 100) / 100, invoices };
+}
+
+async function eachPlate<T>(fn: (plate: string) => Promise<T>) {
+  const plates = FLEET.map((vehicle) => vehicle.plate);
+  const out: T[] = new Array(plates.length);
+  let next = 0;
+  async function worker() {
+    while (next < plates.length) {
+      const index = next;
+      next += 1;
+      out[index] = await fn(plates[index]);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, plates.length) }, () => worker()));
+  return out;
+}
+
+export type PlateMaintenance = { total: number; invoices: number };
+
+export type FleetMaintenanceCost = {
+  state: "ok" | "unavailable";
+  total: number | null;
+  invoices: number | null;
+  byPlate: Record<string, PlateMaintenance | null>;
+};
+
+// Per car, plus a fleet total. A failed lookup keeps the other cars and leaves the fleet total incomplete.
+export function summarisePlateCosts(plates: string[], parts: (PlateMaintenance | null)[]): FleetMaintenanceCost {
+  const byPlate: Record<string, PlateMaintenance | null> = {};
+  plates.forEach((plate, index) => {
+    byPlate[plate] = parts[index] ?? null;
+  });
+  if (plates.length !== parts.length || parts.some((part) => part === null)) {
+    return { state: "unavailable", total: null, invoices: null, byPlate };
+  }
+  const known = parts.filter((part): part is PlateMaintenance => part !== null);
+  const total = Math.round(known.reduce((sum, part) => sum + part.total, 0) * 100) / 100;
+  const invoices = known.reduce((sum, part) => sum + part.invoices, 0);
+  return { state: "ok", total, invoices, byPlate };
+}
+
+// Invoice totals for the hire fleet between two dates.
+export async function fleetMaintenanceCost(from: string, to: string): Promise<FleetMaintenanceCost> {
+  const plates = FLEET.map((vehicle) => vehicle.plate);
+  const parts = await eachPlate(async (plate) => invoiceTotalInPeriod(await maintenanceForPlate(plate), from, to));
+  return summarisePlateCosts(plates, parts);
 }

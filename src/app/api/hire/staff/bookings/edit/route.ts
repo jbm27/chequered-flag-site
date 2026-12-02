@@ -39,6 +39,12 @@ export async function POST(request: Request) {
         staffNote: String(body.staffNote ?? ""),
         deliveryFee: body.deliveryFee,
         amountPaid: body.amountPaid,
+        hireTotal: body.hireTotal,
+        insuranceTotal: body.insuranceTotal,
+        place:
+          body.place && typeof body.place === "object"
+            ? (body.place as { pickupMode?: unknown; pickupAddress?: unknown; returnMode?: unknown; returnAddress?: unknown })
+            : undefined,
       },
       staff.username,
     );

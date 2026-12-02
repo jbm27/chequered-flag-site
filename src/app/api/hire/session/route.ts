@@ -3,11 +3,11 @@ import { NextResponse } from "next/server";
 import { canSeePerformance } from "../../../../lib/access";
 import {
   databaseConfigured,
+  deskUserFromToken,
   httpStatus,
   loginStaff,
   logoutStaff,
   publicError,
-  staffFromToken,
   staffReady,
 } from "../../../../lib/db";
 
@@ -32,9 +32,15 @@ export async function GET() {
   }
   try {
     const ready = await staffReady();
-    const staff = await staffFromToken(cookies().get(COOKIE)?.value);
+    const staff = await deskUserFromToken(cookies().get(COOKIE)?.value);
     return NextResponse.json(
-      { authenticated: Boolean(staff), ready, username: staff?.username || "", performance: canSeePerformance(staff?.username) },
+      {
+        authenticated: Boolean(staff),
+        ready,
+        username: staff?.username || "",
+        role: staff?.role || "",
+        performance: staff?.role === "staff" && canSeePerformance(staff.username),
+      },
       { headers: { "Cache-Control": "no-store" } },
     );
   } catch (error) {
@@ -55,7 +61,10 @@ export async function POST(request: Request) {
   try {
     const session = await loginStaff(String(body.username || ""), String(body.password || ""));
     cookies().set(COOKIE, session.token, cookieOptions(session.maxAge));
-    return NextResponse.json({ authenticated: true, username: session.username }, { headers: { "Cache-Control": "no-store" } });
+    return NextResponse.json(
+      { authenticated: true, username: session.username, role: session.role },
+      { headers: { "Cache-Control": "no-store" } },
+    );
   } catch (error) {
     return NextResponse.json({ error: publicError(error) }, { status: httpStatus(error) });
   }

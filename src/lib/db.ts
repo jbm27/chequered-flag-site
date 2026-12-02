@@ -14,6 +14,7 @@ import {
   type StoredDocuments,
 } from "./documents";
 import { VEHICLE_RECORDS } from "./vehicleRecords";
+import { FUEL_LEVELS, type GateItem, type VehicleJob } from "./vehicleJobs";
 import type { CalendarBooking } from "./ics";
 import { canUseCalendarLink } from "./access";
 import {
@@ -38,6 +39,7 @@ import {
   type PaymentEntry,
   type StaffBooking,
   ksh,
+  deskDeliveryQuote,
 } from "./hire";
 
 const SESSION_DAYS = 14;
@@ -198,6 +200,11 @@ async function setup() {
     );
     -- Payments recorded on the desk (code, amount, who, when), used to spot a code used twice.
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS payment_log jsonb NOT NULL DEFAULT '[]'::jsonb;
+    -- Desk logins have a role (Homer, 2 Dec 2026): 'staff' (the whole hire desk) or 'askari' (the gate log only:
+    -- mileage and fuel when hire cars go out and come back). Every desk feature refuses an askari login.
+    ALTER TABLE staff_users ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'staff';
+    -- Who set the price by hand on the desk (Edit → Price). '' means the standard price (days × daily rate).
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS price_set_by text NOT NULL DEFAULT '';
     CREATE INDEX IF NOT EXISTS bookings_vehicle_status_idx ON bookings (vehicle_id, status);
     CREATE INDEX IF NOT EXISTS bookings_created_idx ON bookings (created_at DESC);
     -- Licence photos, extra drivers and the signed hire agreement for a website booking (one row per booking).
@@ -248,6 +255,21 @@ async function setup() {
       updated_at timestamptz NOT NULL DEFAULT now(),
       updated_by text NOT NULL DEFAULT ''
     );
+    -- Past jobs on a vehicle (Vehicle records → Past jobs): fuel and odometer out and in, and notes, for each hire
+    -- the vehicle went out on. One row per booking and vehicle (a booking moved to another plate keeps its log).
+    CREATE TABLE IF NOT EXISTS vehicle_job_logs (
+      booking_id uuid NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+      vehicle_id text NOT NULL REFERENCES vehicles(id),
+      fuel_out text NOT NULL DEFAULT '',
+      fuel_in text NOT NULL DEFAULT '',
+      km_out integer,
+      km_in integer,
+      notes text NOT NULL DEFAULT '',
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      updated_by text NOT NULL DEFAULT '',
+      PRIMARY KEY (booking_id, vehicle_id)
+    );
+    CREATE INDEX IF NOT EXISTS vehicle_job_logs_vehicle_idx ON vehicle_job_logs (vehicle_id);
   `);
 
   for (const vehicle of FLEET) {
@@ -362,7 +384,8 @@ export async function loadAvailability(pickup: string, returnOn: string, from: s
   const calendar = Array.from({ length: 21 }, (_, index) => addDays(calendarFrom, index));
   const horizon = addDays(today, 180);
   const busy = await busyBookings(db, today, horizon);
-  const span = returnOn === pickup ? 0 : hireDays(pickup, returnOn);
+  // How many days after the pick-up the return is (not the hire days), to keep the same length when suggesting dates.
+  const span = Math.max(0, (dayNumber(returnOn) ?? 0) - (dayNumber(pickup) ?? 0));
   const returnForSpan = (start: string) => (span === 0 ? start : addDays(start, span));
 
   const models: PublicModelCard[] = fleetModels().map((model) => {
@@ -927,6 +950,8 @@ function mapStaff(row: Record<string, unknown>): StaffBooking {
     paymentLog: Array.isArray(row.payment_log) ? (row.payment_log as StaffBooking["paymentLog"]) : [],
     licenceOnFile: Boolean(row.licence_on_file),
     deliveryManual: Boolean(row.delivery_manual),
+    deliveryMode: String(row.delivery_mode || "none"),
+    priceSetBy: String(row.price_set_by || ""),
     hireTotal: Number(row.hire_total),
     insuranceTotal: Number(row.insurance_total),
     deliveryFee: row.delivery_fee === null || row.delivery_fee === undefined ? null : Number(row.delivery_fee),
@@ -957,7 +982,7 @@ export async function listBookings() {
             pickup_on::text, return_on::text, pickup_time, return_time, pickup_location,
             delivery_mode, delivery_summary, delivery_detail, delivery_manual,
             days, daily_rate, hire_total, insurance_total, delivery_fee, total_due,
-            ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log,
+            ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
             source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
             overlap_approved, overlap_note, overlap_by,
             EXISTS (SELECT 1 FROM booking_documents d WHERE d.booking_id = bookings.id) AS has_documents,
@@ -1082,12 +1107,39 @@ export type BookingEdit = {
   staffNote: string;
   deliveryFee?: unknown;
   amountPaid?: unknown;
+  // Price set by hand (whole shillings). Blank or missing: the standard price for the dates and model.
+  hireTotal?: unknown;
+  insuranceTotal?: unknown;
+  // Pick-up and drop-off changed on the desk. Missing: the booking keeps its current places (and any map pins).
+  place?: {
+    pickupMode?: unknown;
+    pickupAddress?: unknown;
+    pickupPin?: unknown;
+    returnMode?: unknown;
+    returnAddress?: unknown;
+    returnPin?: unknown;
+  };
 };
 
+// The pick-up and drop-off wording for a booking whose places were set on the desk.
+function deskPlaces(location: string, pickupAddress: string, returnAddress: string) {
+  if (pickupAddress && returnAddress) {
+    const same = pickupAddress.toLowerCase() === returnAddress.toLowerCase();
+    return {
+      mode: "both",
+      summary: "Delivered to " + pickupAddress + (same ? ", and collected from there" : ", and collected from " + returnAddress),
+    };
+  }
+  if (pickupAddress) return { mode: "deliver", summary: "Delivered to " + pickupAddress + ". You return it to " + location };
+  if (returnAddress) return { mode: "collect", summary: "Collect at " + location + ". Collected from " + returnAddress + " at the end of the hire" };
+  return { mode: "none", summary: "Collect at " + location };
+}
+
 // Staff correct a booking on the desk. Dates, times, model, customer details, the collision damage waiver, the M-Pesa code,
-// the note and (for a priced delivery) the delivery charge can change. The status stays the same.
+// the note, the delivery charge, and (Homer, 1 Dec 2026) the price, the waiver amount and the pick-up and drop-off places
+// can change. The status stays the same.
 // If the model or dates change on a held or paid booking, a free vehicle is found again, keeping the
-// current vehicle when it is still free. Totals are recalculated from the model's daily rate.
+// current vehicle when it is still free. Totals use the model's daily rate unless staff set the price by hand.
 export async function editBooking(id: string, raw: Partial<BookingEdit>, editedBy: string) {
   await ensureReady();
   const db = pool();
@@ -1134,12 +1186,19 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
       delivery_mode: string;
       delivery_fee: number | null;
       delivery_manual: boolean;
+      delivery_summary: string;
+      delivery_detail: string;
       staff_note: string;
       discount: number;
       overlap_approved: boolean;
+      return_on: string;
+      days: number;
+      hire_total: number;
+      insurance_total: number;
+      price_set_by: string;
     }>(
-      `SELECT status, vehicle_id, model_name, pickup_on::text, delivery_mode, delivery_fee, delivery_manual, staff_note, discount,
-              overlap_approved
+      `SELECT status, vehicle_id, model_name, pickup_on::text, delivery_mode, delivery_fee, delivery_manual, delivery_summary,
+              delivery_detail, staff_note, discount, overlap_approved, return_on::text, days, hire_total, insurance_total, price_set_by
        FROM bookings WHERE id = $1 FOR UPDATE`,
       [id],
     );
@@ -1149,12 +1208,74 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
     const today = todayNairobi();
     if (pickup < today && pickup !== row.pickup_on) throw staffError("The pick-up date cannot be moved into the past.", 400);
 
+    // Pick-up and drop-off places changed on the desk (not on a delivery quote: hold it first).
+    let pickupPinValue: { lat: number; lng: number } | null = null;
+    let returnPinValue: { lat: number; lng: number } | null = null;
+    let placeQuote: ReturnType<typeof deskDeliveryQuote> | null = null;
+    let deliveryMode = row.delivery_mode;
+    let deliverySummary = row.delivery_summary;
+    let deliveryDetailText = row.delivery_detail || "";
+    let deliveryManual = row.delivery_manual;
+    if (raw.place) {
+      if (row.status === "quote") throw staffError("Hold the delivery quote first, then change the pick-up or drop-off.", 409);
+      const address = (mode: unknown, value: unknown, what: string) => {
+        if (mode !== "address") return "";
+        const textValue = text(value, 200);
+        if (textValue.length < 3) throw staffError("Enter the " + what + " address.", 400);
+        return textValue;
+      };
+      const pickupAddress = address(raw.place.pickupMode, raw.place.pickupAddress, "delivery");
+      const returnAddress = address(raw.place.returnMode, raw.place.returnAddress, "collection");
+      // Map pins (from the same address search and map as the website), inside Kenya's rough bounds.
+      const pinOf = (value: unknown) => {
+        const v = (value || {}) as { lat?: unknown; lng?: unknown };
+        const lat = Number(v.lat);
+        const lng = Number(v.lng);
+        return Number.isFinite(lat) && Number.isFinite(lng) && lat > -5.5 && lat < 5.5 && lng > 33 && lng < 42.5 ? { lat, lng } : null;
+      };
+      pickupPinValue = pickupAddress ? pinOf(raw.place.pickupPin) : null;
+      returnPinValue = returnAddress ? pinOf(raw.place.returnPin) : null;
+      const places = deskPlaces(location, pickupAddress, returnAddress);
+      deliveryMode = places.mode;
+      deliverySummary = places.summary;
+      deliveryManual = false;
+      placeQuote =
+        places.mode === "none"
+          ? null
+          : deskDeliveryQuote(model.category, pickupAddress ? pickupPinValue : false, returnAddress ? returnPinValue : false);
+      const pinText = (label: string, pin: { lat: number; lng: number } | null) =>
+        pin ? "\n" + label + ": " + pin.lat.toFixed(5) + ", " + pin.lng.toFixed(5) : "";
+      deliveryDetailText =
+        places.mode === "none"
+          ? ""
+          : "Set on the desk by " + editedBy.slice(0, 60) + " on " + todayNairobi() + "." +
+            (pickupAddress ? "\nDelivery to: " + pickupAddress : "") +
+            pinText("Pin", pickupPinValue) +
+            (returnAddress ? "\nCollection from: " + returnAddress : "") +
+            pinText("Collection pin", returnPinValue) +
+            (placeQuote && placeQuote.complete ? "\n" + placeQuote.breakdown : "");
+    } else if (row.delivery_mode === "none") {
+      deliverySummary = "Collect at " + location;
+    } else if (row.delivery_mode === "deliver" && / You return it to /.test(row.delivery_summary)) {
+      deliverySummary = row.delivery_summary.replace(/ You return it to .*$/, " You return it to " + location);
+    } else if (row.delivery_mode === "collect") {
+      deliverySummary = row.delivery_summary.replace(/^Collect at .*?\. Collected from /, "Collect at " + location + ". Collected from ");
+    }
+
     // Delivery charge: staff can correct it on a priced delivery. Quotes keep using Hold the vehicle.
     let fee = row.delivery_fee === null || row.delivery_fee === undefined ? null : Number(row.delivery_fee);
-    if (row.status !== "quote" && row.delivery_mode !== "none" && raw.deliveryFee !== undefined && raw.deliveryFee !== "") {
+    if (deliveryMode === "none") fee = null;
+    else if (row.status !== "quote" && raw.deliveryFee !== undefined && raw.deliveryFee !== "") {
       const parsed = wholeShillings(raw.deliveryFee);
       if (parsed === null) throw staffError("Enter the delivery charge as a whole number of shillings.", 400);
       fee = parsed;
+    }
+    // No charge typed for new places with map pins: the website's price for them.
+    if (raw.place && deliveryMode !== "none" && (raw.deliveryFee === undefined || raw.deliveryFee === "") && placeQuote?.complete) {
+      fee = placeQuote.fee;
+    }
+    if (raw.place && deliveryMode !== "none" && fee === null) {
+      throw staffError("Find the address on the map to work out the delivery charge, or type the charge (0 if it's free).", 400);
     }
 
     let vehicleId: string | null = row.vehicle_id;
@@ -1193,9 +1314,29 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
       if (!vehicleId) throw staffError("No " + model.name + " is free for those dates.", 409);
     }
 
-    const days = hireDays(pickup, returnOn);
-    const hireTotal = days * model.rate;
-    const insuranceTotal = raw.insure && model.addon > 0 ? days * model.addon : 0;
+    // A booking whose dates and model don't change keeps its stored days and price (so bookings made before hire
+    // days became calendar days don't change price when staff edit something else). Otherwise: the standard price.
+    const unchanged = pickup === row.pickup_on && returnOn === row.return_on && model.name === row.model_name;
+    const days = unchanged ? Number(row.days) : hireDays(pickup, returnOn);
+    // The price: the standard price for the dates and model, unless staff typed their own (not on a quote).
+    const standardHire = unchanged && !row.price_set_by ? Number(row.hire_total) : days * model.rate;
+    const standardCover =
+      raw.insure && model.addon > 0
+        ? unchanged && !row.price_set_by && Number(row.insurance_total) > 0
+          ? Number(row.insurance_total)
+          : days * model.addon
+        : 0;
+    const typed = (value: unknown, what: string) => {
+      if (value === undefined || value === null || String(value).trim() === "" || row.status === "quote") return null;
+      const parsed = wholeShillings(value);
+      if (parsed === null) throw staffError("Enter the " + what + " as a whole number of shillings.", 400);
+      return parsed;
+    };
+    const hireTotal = typed(raw.hireTotal, "hire charge") ?? standardHire;
+    const insuranceTotal = raw.insure ? typed(raw.insuranceTotal, "waiver charge") ?? standardCover : 0;
+    const feeByHand = Boolean(placeQuote?.complete && fee !== null && fee !== placeQuote.fee);
+    const priceSetBy = hireTotal !== standardHire || insuranceTotal !== standardCover || feeByHand ? editedBy.slice(0, 60) : "";
+    const dailyRate = hireTotal === standardHire ? model.rate : Math.round(hireTotal / Math.max(1, days));
     const discount = Number(row.discount || 0);
     if (discount > hireTotal + insuranceTotal + (fee || 0)) {
       throw staffError(
@@ -1227,7 +1368,8 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
            pickup_on = $7, return_on = $8, pickup_time = $9, return_time = $10, pickup_location = $11,
            days = $12, daily_rate = $13, hire_total = $14, insurance_total = $15, delivery_fee = $16, total_due = $17,
            ooh = $18, ooh_note = $19, mpesa_code = $20, staff_note = $21,
-           amount_paid = COALESCE($22::integer, amount_paid)
+           amount_paid = COALESCE($22::integer, amount_paid),
+           delivery_mode = $23, delivery_summary = $24, delivery_detail = $25, delivery_manual = $26, price_set_by = $27
        WHERE id = $1`,
       [
         id,
@@ -1242,7 +1384,7 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
         retTime,
         location,
         days,
-        model.rate,
+        dailyRate,
         hireTotal,
         insuranceTotal,
         fee,
@@ -1252,6 +1394,11 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
         mpesaCode,
         staffNote,
         amountPaid,
+        deliveryMode,
+        deliverySummary,
+        deliveryDetailText,
+        deliveryManual,
+        priceSetBy,
       ],
     );
     await client.query("COMMIT");
@@ -2114,6 +2261,220 @@ export async function updateVehicleRecord(id: string, raw: { year?: unknown; km?
   return { ok: true };
 }
 
+// ---------- Past jobs on a vehicle ----------
+
+// Every hire the vehicle has been out on (held or paid, collected by today), newest first, with its log.
+// Also lists jobs logged on this vehicle whose booking was later moved to another plate.
+export async function listVehicleJobs(vehicleId: string): Promise<VehicleJob[]> {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!FLEET.some((vehicle) => vehicle.id === vehicleId)) throw staffError("That vehicle was not found.", 404);
+  const today = todayNairobi();
+  const result = await db.query<{
+    id: string; reference: string; status: string; customer_name: string; pickup_on: string; pickup_time: string;
+    return_on: string; return_time: string; days: number; vehicle_id: string | null;
+    fuel_out: string | null; fuel_in: string | null; km_out: number | null; km_in: number | null; notes: string | null;
+    updated_at: Date | null; updated_by: string | null;
+  }>(
+    `SELECT b.id::text, b.reference, b.status, b.customer_name, b.pickup_on::text, b.pickup_time, b.return_on::text,
+            b.return_time, b.days, b.vehicle_id, l.fuel_out, l.fuel_in, l.km_out, l.km_in, l.notes, l.updated_at, l.updated_by
+     FROM bookings b
+     LEFT JOIN vehicle_job_logs l ON l.booking_id = b.id AND l.vehicle_id = $1
+     WHERE (b.vehicle_id = $1 AND b.status IN ('pending', 'confirmed') AND b.pickup_on <= $2::date)
+        OR l.booking_id IS NOT NULL
+     ORDER BY b.pickup_on DESC, b.pickup_time DESC
+     LIMIT 500`,
+    [vehicleId, today],
+  );
+  return result.rows.map((row) => ({
+    bookingId: row.id,
+    reference: row.reference,
+    status: row.status,
+    customerName: row.customer_name,
+    pickup: row.pickup_on,
+    pickTime: row.pickup_time,
+    returnOn: row.return_on,
+    retTime: row.return_time,
+    days: Number(row.days),
+    onHireNow: row.vehicle_id === vehicleId && row.pickup_on <= today && row.return_on >= today && row.status !== "cancelled",
+    movedAway: row.vehicle_id !== vehicleId,
+    fuelOut: row.fuel_out || "",
+    fuelIn: row.fuel_in || "",
+    kmOut: row.km_out === null ? null : Number(row.km_out),
+    kmIn: row.km_in === null ? null : Number(row.km_in),
+    notes: row.notes || "",
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : "",
+    updatedBy: row.updated_by || "",
+  }));
+}
+
+// Staff enter or correct a job's fuel and odometer readings and notes. A mileage-in reading higher than the
+// vehicle's odometer updates the odometer (and counts as the record being updated after the hire).
+export async function saveVehicleJob(
+  raw: { bookingId?: unknown; vehicleId?: unknown; fuelOut?: unknown; fuelIn?: unknown; kmOut?: unknown; kmIn?: unknown; notes?: unknown },
+  by: string,
+) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const vehicleId = String(raw.vehicleId ?? "");
+  const bookingId = String(raw.bookingId ?? "");
+  if (!FLEET.some((vehicle) => vehicle.id === vehicleId)) throw staffError("That vehicle was not found.", 404);
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That job was not found.", 404);
+  const fuel = (value: unknown, what: string) => {
+    const text = String(value ?? "").trim();
+    if (text && !(FUEL_LEVELS as readonly string[]).includes(text)) throw staffError("Choose the fuel " + what + " from the list.", 400);
+    return text;
+  };
+  const km = (value: unknown, what: string) => {
+    const text = String(value ?? "").trim().replace(/[,\s]/g, "");
+    if (!text) return null;
+    if (!/^\d+$/.test(text) || Number(text) > 3_000_000) throw staffError("Enter the mileage " + what + " in whole kilometres, or leave it blank.", 400);
+    return Number(text);
+  };
+  const fuelOut = fuel(raw.fuelOut, "out");
+  const fuelIn = fuel(raw.fuelIn, "in");
+  const kmOut = km(raw.kmOut, "out");
+  const kmIn = km(raw.kmIn, "in");
+  if (kmOut !== null && kmIn !== null && kmIn < kmOut) throw staffError("The mileage in can't be lower than the mileage out.", 400);
+  const notes = String(raw.notes ?? "").replace(/\r/g, "").trim().slice(0, 2000);
+  const booking = await db.query<{ reference: string; vehicle_id: string | null; logged: boolean; old_km: number | null }>(
+    `SELECT reference, vehicle_id,
+            EXISTS (SELECT 1 FROM vehicle_job_logs l WHERE l.booking_id = b.id AND l.vehicle_id = $2) AS logged,
+            (SELECT GREATEST(l.km_in, l.km_out) FROM vehicle_job_logs l WHERE l.booking_id = b.id AND l.vehicle_id = $2) AS old_km
+     FROM bookings b WHERE b.id = $1`,
+    [bookingId, vehicleId],
+  );
+  const row = booking.rows[0];
+  if (!row || (row.vehicle_id !== vehicleId && !row.logged)) throw staffError("That job was not found on this vehicle.", 404);
+  const who = by.slice(0, 60);
+  await db.query(
+    `INSERT INTO vehicle_job_logs (booking_id, vehicle_id, fuel_out, fuel_in, km_out, km_in, notes, updated_at, updated_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, now(), $8)
+     ON CONFLICT (booking_id, vehicle_id) DO UPDATE SET
+       fuel_out = EXCLUDED.fuel_out, fuel_in = EXCLUDED.fuel_in, km_out = EXCLUDED.km_out, km_in = EXCLUDED.km_in,
+       notes = EXCLUDED.notes, updated_at = now(), updated_by = EXCLUDED.updated_by`,
+    [bookingId, vehicleId, fuelOut, fuelIn, kmOut, kmIn, notes, who],
+  );
+  // The odometer follows the highest reading. If this job set the odometer and its reading is now corrected
+  // (a typing mistake), the odometer is corrected with it.
+  let odometer = false;
+  const newest = Math.max(kmIn ?? -1, kmOut ?? -1);
+  if (newest >= 0) {
+    const fromThisJob = "% (job " + row.reference + ")";
+    const updated = await db.query(
+      `INSERT INTO vehicle_records (vehicle_id, odometer_km, updated_at, updated_by)
+       VALUES ($1, $2, now(), $3)
+       ON CONFLICT (vehicle_id) DO UPDATE SET odometer_km = EXCLUDED.odometer_km, updated_at = now(), updated_by = EXCLUDED.updated_by
+       WHERE vehicle_records.odometer_km IS NULL
+          OR vehicle_records.odometer_km < EXCLUDED.odometer_km
+          OR (vehicle_records.odometer_km = $4 AND vehicle_records.updated_by LIKE $5 AND vehicle_records.odometer_km <> EXCLUDED.odometer_km)`,
+      [vehicleId, newest, who + " (job " + row.reference + ")", row.old_km, fromThisJob],
+    );
+    odometer = (updated.rowCount || 0) > 0;
+  }
+  return { ok: true, reference: row.reference, odometer: odometer ? newest : null };
+}
+
+// ---------- The Askari's gate log ----------
+
+// Hire cars going out or coming back from 3 days ago to tomorrow, and those out now, with what's been logged.
+export async function gateList(): Promise<{ today: string; items: GateItem[] }> {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const today = todayNairobi();
+  const result = await db.query<{
+    id: string; reference: string; vehicle_id: string; customer_name: string; pickup_on: string; pickup_time: string;
+    return_on: string; return_time: string; pickup_location: string; delivery_mode: string;
+    fuel_out: string | null; km_out: number | null; fuel_in: string | null; km_in: number | null; notes: string | null;
+    updated_by: string | null; odometer_km: number | null;
+  }>(
+    `SELECT b.id::text, b.reference, b.vehicle_id, b.customer_name, b.pickup_on::text, b.pickup_time, b.return_on::text,
+            b.return_time, b.pickup_location, b.delivery_mode,
+            l.fuel_out, l.km_out, l.fuel_in, l.km_in, l.notes, l.updated_by, r.odometer_km
+     FROM bookings b
+     LEFT JOIN vehicle_job_logs l ON l.booking_id = b.id AND l.vehicle_id = b.vehicle_id
+     LEFT JOIN vehicle_records r ON r.vehicle_id = b.vehicle_id
+     WHERE b.status IN ('pending', 'confirmed') AND b.vehicle_id IS NOT NULL
+       AND (b.pickup_on BETWEEN $1::date - 3 AND $1::date + 1
+            OR b.return_on BETWEEN $1::date - 3 AND $1::date + 1
+            OR (b.pickup_on < $1::date AND b.return_on > $1::date))
+     ORDER BY b.pickup_on, b.pickup_time`,
+    [today],
+  );
+  return {
+    today,
+    items: result.rows.map((row) => {
+      const vehicle = vehicleById(row.vehicle_id);
+      return {
+        bookingId: row.id,
+        reference: row.reference,
+        vehicleId: row.vehicle_id,
+        plate: vehicle?.plate || "",
+        vehicle: vehicle ? vehicle.model : "",
+        customer: firstNameAndInitial(row.customer_name),
+        pickup: row.pickup_on,
+        pickTime: row.pickup_time,
+        returnOn: row.return_on,
+        retTime: row.return_time,
+        branch: row.pickup_location,
+        delivered: row.delivery_mode === "deliver" || row.delivery_mode === "both",
+        collected: row.delivery_mode === "both" || row.delivery_mode === "collect",
+        fuelOut: row.fuel_out || "",
+        kmOut: row.km_out === null ? null : Number(row.km_out),
+        fuelIn: row.fuel_in || "",
+        kmIn: row.km_in === null ? null : Number(row.km_in),
+        notes: row.notes || "",
+        updatedBy: row.updated_by || "",
+        odometer: row.odometer_km === null ? null : Number(row.odometer_km),
+      };
+    }),
+  };
+}
+
+// The Askari logs a car going out ("out") or coming back ("in"): mileage and fuel, and an optional note, which is
+// added to the job's notes with a label. Saved into the vehicle's Past jobs, so the desk sees it straight away.
+export async function saveGateLog(raw: { bookingId?: unknown; stage?: unknown; km?: unknown; fuel?: unknown; note?: unknown }, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const bookingId = String(raw.bookingId ?? "");
+  const stage = raw.stage === "in" ? "in" : raw.stage === "out" ? "out" : "";
+  if (!stage) throw staffError("Choose going out or coming back.", 400);
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That hire was not found.", 404);
+  if (!String(raw.km ?? "").trim()) throw staffError("Enter the mileage on the dashboard.", 400);
+  if (!String(raw.fuel ?? "").trim()) throw staffError("Choose the fuel level.", 400);
+  const current = await db.query<{
+    vehicle_id: string | null; status: string; fuel_out: string | null; km_out: number | null; fuel_in: string | null;
+    km_in: number | null; notes: string | null;
+  }>(
+    `SELECT b.vehicle_id, b.status, l.fuel_out, l.km_out, l.fuel_in, l.km_in, l.notes
+     FROM bookings b LEFT JOIN vehicle_job_logs l ON l.booking_id = b.id AND l.vehicle_id = b.vehicle_id
+     WHERE b.id = $1`,
+    [bookingId],
+  );
+  const row = current.rows[0];
+  if (!row || !row.vehicle_id || (row.status !== "pending" && row.status !== "confirmed")) throw staffError("That hire was not found.", 404);
+  const note = String(raw.note ?? "").replace(/\r/g, "").trim().slice(0, 500);
+  const notes = [row.notes || "", note ? "Gate (" + (stage === "out" ? "going out" : "coming back") + ", " + by.slice(0, 60) + "): " + note : ""]
+    .filter(Boolean)
+    .join("\n");
+  return saveVehicleJob(
+    {
+      bookingId,
+      vehicleId: row.vehicle_id,
+      fuelOut: stage === "out" ? raw.fuel : row.fuel_out || "",
+      kmOut: stage === "out" ? raw.km : row.km_out ?? "",
+      fuelIn: stage === "in" ? raw.fuel : row.fuel_in || "",
+      kmIn: stage === "in" ? raw.km : row.km_in ?? "",
+      notes,
+    },
+    by,
+  );
+}
+
 // Staff only: the licence photos, drivers and signature saved with a booking.
 // Staff add or change drivers and licence photos on the desk ("Drivers and licences" in Edit).
 // raw.drivers: up to MAX_DRIVERS of { name, phone, photo?: DocImage, keep?: index of a driver already saved
@@ -2228,18 +2589,19 @@ export async function listStaff() {
   await ensureReady();
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
-  const result = await db.query<{ username: string }>("SELECT username FROM staff_users ORDER BY username");
-  return result.rows.map((row) => ({ username: row.username }));
+  const result = await db.query<{ username: string; role: string }>("SELECT username, role FROM staff_users ORDER BY username");
+  return result.rows.map((row) => ({ username: row.username, role: row.role === "askari" ? "askari" : "staff" }));
 }
 
-export async function createStaff(username: string, password: string) {
+export async function createStaff(username: string, password: string, roleRaw: unknown = "staff") {
   await ensureReady();
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
   const name = checkedStaffCredentials(username, password);
+  const role = roleRaw === "askari" ? "askari" : "staff";
   const { salt, hash } = hashPassword(password);
   try {
-    await db.query("INSERT INTO staff_users (username, password_hash, salt) VALUES ($1, $2, $3)", [name, hash, salt]);
+    await db.query("INSERT INTO staff_users (username, password_hash, salt, role) VALUES ($1, $2, $3, $4)", [name, hash, salt, role]);
   } catch (error) {
     if ((error as { code?: string }).code === "23505") {
       const taken = new Error("That username is already in use.");
@@ -2272,8 +2634,8 @@ export async function loginStaff(username: string, password: string) {
     (error as Error & { status?: number }).status = 429;
     throw error;
   }
-  const found = await db.query<{ id: number; password_hash: string; salt: string }>(
-    "SELECT id, password_hash, salt FROM staff_users WHERE username = $1",
+  const found = await db.query<{ id: number; password_hash: string; salt: string; role: string }>(
+    "SELECT id, password_hash, salt, role FROM staff_users WHERE username = $1",
     [name],
   );
   const row = found.rows[0];
@@ -2294,22 +2656,31 @@ export async function loginStaff(username: string, password: string) {
     row.id,
     expires.toISOString(),
   ]);
-  return { token, username: name, maxAge: SESSION_DAYS * 86400 };
+  return { token, username: name, role: row.role === "askari" ? "askari" : "staff", maxAge: SESSION_DAYS * 86400 };
 }
 
-export async function staffFromToken(token: string | undefined) {
+// Who is signed in, with their role ('staff' or 'askari'). Only the session check and the gate log use this.
+export async function deskUserFromToken(token: string | undefined): Promise<{ username: string; role: "staff" | "askari" } | null> {
   if (!token) return null;
   await ensureReady();
   const db = pool();
   if (!db) return null;
-  const result = await db.query<{ username: string }>(
-    `SELECT u.username
+  const result = await db.query<{ username: string; role: string }>(
+    `SELECT u.username, u.role
      FROM staff_sessions s
      JOIN staff_users u ON u.id = s.staff_id
      WHERE s.token_hash = $1 AND s.expires_at > now()`,
     [tokenHash(token)],
   );
-  return result.rows[0] || null;
+  const row = result.rows[0];
+  return row ? { username: row.username, role: row.role === "askari" ? "askari" : "staff" } : null;
+}
+
+// A signed-in desk staff member. An askari login gets null here, so every desk feature (bookings, payments,
+// customers, prices, vehicle records, the team…) refuses it; the askari only has the gate log.
+export async function staffFromToken(token: string | undefined) {
+  const user = await deskUserFromToken(token);
+  return user && user.role === "staff" ? { username: user.username } : null;
 }
 
 export async function logoutStaff(token: string | undefined) {

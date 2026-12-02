@@ -205,11 +205,14 @@ export function formatDayShort(iso: string) {
   });
 }
 
+// Hire days are calendar days (Homer, 1 Dec 2026): every day from the collection date to the return date counts,
+// whatever the times. 15th → 15th = 1 day, 15th → 16th = 2 days, 15th 16:00 → 17th 09:00 = 3 days.
+// (Before, nights were counted: 15th → 16th was 1 day.) Bookings made before keep their stored days and price.
 export function hireDays(pickup: string, returnOn: string) {
   const start = dayNumber(pickup);
   const end = dayNumber(returnOn);
   if (start === null || end === null || end < start) return 0;
-  return Math.max(1, end - start);
+  return end - start + 1;
 }
 
 export function exclusiveEnd(pickup: string, returnOn: string) {
@@ -290,6 +293,41 @@ export function deliveryCharge(km: number, category: VehicleCategory, trips: num
   const rate = DELIVERY.perKm[category] ?? DELIVERY.perKm.saloon;
   const perTrip = chargedKm * rate;
   return { chargedKm, rate, perTrip, fee: perTrip * trips };
+}
+
+// Delivery and collection priced on the desk exactly as on the website (Homer, 2 Dec 2026): each trip from its own
+// map pin, straight-line km from the workshop, the first DELIVERY.freeKm free, then the rate for the vehicle class.
+// A trip whose address has no pin can't be measured: complete is false and the charge has to be typed.
+export type Pin = { lat: number; lng: number };
+export function deskDeliveryQuote(category: VehicleCategory, delivery: Pin | null | false, collection: Pin | null | false) {
+  // false: that trip isn't needed (picked up or returned at the branch).
+  const parts: string[] = [];
+  let fee = 0;
+  let complete = true;
+  const leg = (label: string, pin: Pin | null | false) => {
+    if (pin === false) return;
+    if (!pin) {
+      complete = false;
+      parts.push(label + ": no map pin");
+      return;
+    }
+    const km = straightKm(pin.lat, pin.lng);
+    const c = deliveryCharge(km, category, 1);
+    fee += c.fee;
+    parts.push(label + " about " + km + " km: " + (c.fee ? c.chargedKm + " km over " + DELIVERY.freeKm + " km × " + ksh(c.rate) + " = " + ksh(c.fee) : "free"));
+  };
+  leg("Delivery", delivery);
+  leg("Collection", collection);
+  return { fee, complete, breakdown: parts.join(". ") };
+}
+
+// The map pins in a booking's delivery details ("Pin: -1.2, 36.7" and "Collection pin: …", as saved by the website).
+export function pinsFromDetail(detail: string) {
+  const read = (label: string) => {
+    const m = new RegExp("(?:^|\\n)" + label + ": (-?\\d+\\.\\d+), (-?\\d+\\.\\d+)").exec(detail || "");
+    return m ? { lat: Number(m[1]), lng: Number(m[2]) } : null;
+  };
+  return { delivery: read("Pin"), collection: read("Collection pin") };
 }
 
 export function placeById(id: string) {
@@ -659,6 +697,8 @@ export type StaffBooking = {
   oohNote: string;
   mpesaCode: string;
   staffNote: string;
+  deliveryMode?: string; // none, deliver, both, or collect (set on the desk: picked up at a branch, collected from an address)
+  priceSetBy?: string; // who set the price by hand on the desk; "" for the standard price
   hasDocuments?: boolean;
   licenceOnFile?: boolean; // the main driver's licence was reused from one on file: check it at handover
   paymentLog?: PaymentEntry[];

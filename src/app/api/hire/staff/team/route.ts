@@ -34,7 +34,7 @@ export async function POST(request: Request) {
   if (!databaseConfigured()) {
     return NextResponse.json({ error: "Bookings are not connected yet." }, { status: 503 });
   }
-  let body: { username?: string; password?: string };
+  let body: { username?: string; password?: string; role?: string };
   try {
     body = await request.json();
   } catch {
@@ -42,7 +42,7 @@ export async function POST(request: Request) {
   }
   try {
     await requireStaff();
-    const member = await createStaff(String(body.username || ""), String(body.password || ""));
+    const member = await createStaff(String(body.username || ""), String(body.password || ""), body.role);
     const team = await listStaff();
     return NextResponse.json({ username: member.username, team }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {

@@ -5,6 +5,7 @@ import { addDays, balanceOf, dayNumber, exclusiveEnd, formatDay, ksh, todayNairo
 import DeskAddBooking from "./DeskAddBooking";
 import DeskEditBooking from "./DeskEditBooking";
 import DeskVehicleEdit from "./DeskVehicleEdit";
+import DeskVehicleJobs from "./DeskVehicleJobs";
 import DeskMatchPayment from "./DeskMatchPayment";
 import DeskBell from "./DeskBell";
 import DeskCalendarLink from "./DeskCalendarLink";
@@ -13,12 +14,14 @@ import DeskAllocate from "./DeskAllocate";
 import { clashesFor } from "./DeskPlateChoice";
 import DeskReviews, { AskForReview } from "./DeskReviews";
 import DeskDiscountCodes from "./DeskDiscountCodes";
+import { useCalendarScroll } from "./useCalendarScroll";
 import { bookingCodes, duplicateCodes, looksLikeMpesaCode, normaliseCode } from "../lib/payments";
 import DeskCustomers, { type LicenceOnFileRow } from "./DeskCustomers";
 import DeskPerformance from "./DeskPerformance";
 import { canManageDiscountCodes, canSeePerformance, canUseCalendarLink } from "../lib/access";
 import DeskDocuments from "./DeskDocuments";
 import WorkshopHistory from "./WorkshopHistory";
+import GateLog from "./GateLog";
 
 // Staff desk laid out like Homer's fleet dashboard design (V1.5).
 // It only uses the data and actions the desk already had: bookings, the fleet list, staff logins,
@@ -45,6 +48,7 @@ export type DeskVehicle = {
 
 type Chip = { label: string; bg: string; fg: string; bd: string };
 type SectionKey = "overview" | "calendar" | "table" | "payments" | "customers" | "performance" | "vehicles" | "compare" | "schedule" | "reviews" | "codes";
+const VIEW_KEYS = ["overview", "calendar", "table", "payments", "customers", "performance", "vehicles", "compare", "schedule", "reviews", "codes"] as const;
 
 const WIN = 28;
 // Payment colours (Homer, Nov 2026): dark green paid in full, yellow part paid, red nothing paid yet.
@@ -227,7 +231,16 @@ export default function HireDesk() {
   const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(true);
 
-  const [team, setTeam] = useState<string[]>([]);
+  const [team, setTeam] = useState<{ username: string; role: string }[]>([]);
+  const [memberRole, setMemberRole] = useState<"staff" | "askari">("staff");
+  // "askari": the gate log only (GateLog). "staff": the whole desk.
+  const [role, setRole] = useState("");
+  const [showGate, setShowGate] = useState(false);
+  const [activeSection, setActiveSection] = useState<SectionKey | "">("");
+  // Which section is the main page (Homer, 2 Dec 2026): one at a time, chosen from the menu, or "all" for the long
+  // page. Kept in the address (#vehicles), so refreshing keeps it and Back goes to the previous section.
+  const [view, setView] = useState<SectionKey | "all">("calendar");
+  const [menuOpen, setMenuOpen] = useState(false);
   const [memberName, setMemberName] = useState("");
   const [memberPassword, setMemberPassword] = useState("");
   const [memberPasswordAgain, setMemberPasswordAgain] = useState("");
@@ -255,6 +268,9 @@ export default function HireDesk() {
   const [detailOpen, setDetailOpen] = useState(true);
   const [offset, setOffset] = useState(0);
   const [availOffset, setAvailOffset] = useState(0);
+  // Drag, or use the mouse wheel over the dates, to move through the calendars (useCalendarScroll).
+  const calScroll = useCalendarScroll((days) => setOffset((v) => v + days), WIN);
+  const availScroll = useCalendarScroll((days) => setAvailOffset((v) => v + days), WIN);
   const [before, setBefore] = useState(1);
   const [after, setAfter] = useState(1);
   const [type, setType] = useState<(typeof TYPES)[number]["id"]>("all");
@@ -282,6 +298,7 @@ export default function HireDesk() {
       return;
     }
     setReady(Boolean(body.ready));
+    setRole(body.authenticated ? body.role || "staff" : "");
     setSignedIn(body.authenticated ? body.username : "");
     setLoading(false);
   }
@@ -336,7 +353,7 @@ export default function HireDesk() {
       setTeamError(body.error || "The team list could not be loaded.");
       return;
     }
-    setTeam((body.team || []).map((member: { username: string }) => member.username));
+    setTeam(body.team || []);
   }
 
   useEffect(() => {
@@ -344,11 +361,47 @@ export default function HireDesk() {
   }, []);
 
   useEffect(() => {
-    if (signedIn) {
+    if (signedIn && role !== "askari") {
       loadBookings();
       loadTeam();
     }
-  }, [signedIn]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signedIn, role]);
+
+  // Left-hand menu: highlight the section being looked at.
+  useEffect(() => {
+    if (!signedIn || role === "askari") return;
+    let frame = 0;
+    const onScroll = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        let current = "";
+        document.querySelectorAll<HTMLElement>("[data-desk-section]").forEach((el) => {
+          if (el.getBoundingClientRect().top < 160) current = el.dataset.deskSection || "";
+        });
+        setActiveSection(current as SectionKey | "");
+      });
+    };
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("scroll", onScroll);
+    };
+  }, [signedIn, role]);
+
+  useEffect(() => {
+    const fromHash = () => {
+      const key = window.location.hash.replace("#", "");
+      if (key === "all" || (VIEW_KEYS as readonly string[]).includes(key)) {
+        setView(key as SectionKey | "all");
+        if (key !== "all") setOpen((value) => ({ ...value, [key]: true }));
+      }
+    };
+    fromHash();
+    window.addEventListener("hashchange", fromHash);
+    return () => window.removeEventListener("hashchange", fromHash);
+  }, []);
 
   async function signIn(event: React.FormEvent) {
     event.preventDefault();
@@ -364,12 +417,15 @@ export default function HireDesk() {
       return;
     }
     setPassword("");
+    setRole(body.role || "staff");
     setSignedIn(body.username);
   }
 
   async function signOut() {
     await fetch("/api/hire/session", { method: "DELETE" });
     setSignedIn("");
+    setRole("");
+    setShowGate(false);
     setBookings([]);
     setFleet([]);
     setSelectedId("");
@@ -391,7 +447,7 @@ export default function HireDesk() {
     const response = await fetch("/api/hire/staff/team", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: memberName, password: memberPassword }),
+      body: JSON.stringify({ username: memberName, password: memberPassword, role: memberRole }),
     });
     const body = await response.json();
     setAddingMember(false);
@@ -403,7 +459,7 @@ export default function HireDesk() {
       setTeamError(body.error || "That team member could not be added.");
       return;
     }
-    setTeam((body.team || []).map((member: { username: string }) => member.username));
+    setTeam(body.team || []);
     setMemberName("");
     setMemberPassword("");
     setMemberPasswordAgain("");
@@ -754,9 +810,105 @@ export default function HireDesk() {
     URL.revokeObjectURL(url);
   }
 
+  // Left-hand menu (Homer, 2 Dec 2026): jump to any section; it opens the section if it's closed.
+  const menu: { key: SectionKey; label: string }[] = [
+    { key: "overview", label: "Overview" },
+    { key: "calendar", label: "Booking calendar" },
+    { key: "table", label: "Bookings" },
+    { key: "payments", label: "Payments" },
+    { key: "customers", label: "Customer log" },
+    ...(canSeePerformance(signedIn) ? [{ key: "performance" as SectionKey, label: "Performance" }] : []),
+    { key: "vehicles", label: "Vehicle records" },
+    { key: "compare", label: "Paid vs awaiting" },
+    { key: "schedule", label: "Cleaning and workshop" },
+    ...(canManageDiscountCodes(signedIn) ? [{ key: "codes" as SectionKey, label: "Discount codes" }] : []),
+    { key: "reviews", label: "Customer reviews" },
+  ];
+  function goTo(key: SectionKey | "all") {
+    if (key !== "all") setOpen((value) => ({ ...value, [key]: true }));
+    setView(key);
+    setMenuOpen(false);
+    if (window.location.hash !== "#" + key) window.history.pushState(null, "", "#" + key);
+    window.scrollTo({ top: 0 });
+  }
+  // Show a section only when it's the main page (or every section on the long page).
+  const vis = (key: SectionKey) => (view === "all" || view === key ? "" : " hidden");
+  const viewing = view === "all" ? activeSection : view;
+  const menuButton = (item: { key: SectionKey; label: string }) => (
+    <button
+      key={item.key}
+      type="button"
+      onClick={() => goTo(item.key)}
+      aria-current={viewing === item.key ? "page" : undefined}
+      className={
+        "flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm " +
+        (viewing === item.key ? "bg-[#171717] font-bold text-white" : "text-[#171717] hover:bg-[#ebebe8]")
+      }
+    >
+      <span>{item.label}</span>
+      {flags[item.key] && <span aria-label="Needs attention" className="h-2 w-2 flex-none rounded-full bg-[#d93025]" />}
+    </button>
+  );
+  const menuExtras = (
+    <>
+      <button
+        type="button"
+        onClick={() => goTo("all")}
+        aria-current={view === "all" ? "page" : undefined}
+        className={
+          "w-full rounded-lg px-3 py-2 text-left text-sm " +
+          (view === "all" ? "bg-[#ebebe8] font-bold text-[#171717]" : "text-[#595959] hover:bg-[#ebebe8]")
+        }
+      >
+        Show all sections
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          setShowAdd(true);
+          setMenuOpen(false);
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }}
+        className="mt-2 w-full rounded-lg bg-[#171717] px-3 py-2 text-left text-sm font-bold text-white"
+      >
+        + Add booking
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          setShowGate((v) => !v);
+          setMenuOpen(false);
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }}
+        className="mt-1 w-full rounded-lg px-3 py-2 text-left text-sm text-[#171717] hover:bg-[#ebebe8]"
+      >
+        {showGate ? "Close gate log" : "Gate log (Askari view)"}
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          setShowTeam(true);
+          setMenuOpen(false);
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }}
+        className="w-full rounded-lg px-3 py-2 text-left text-sm text-[#171717] hover:bg-[#ebebe8]"
+      >
+        Team
+      </button>
+    </>
+  );
+
   // ---------- rendering ----------
   if (loading) {
     return <p className="mx-auto max-w-3xl px-5 py-16 text-sm text-[#595959]">Checking sign-in…</p>;
+  }
+
+  if (signedIn && role === "askari") {
+    return (
+      <div className="min-h-[70vh] bg-[#f7f7f5] text-[15px] text-[#171717]">
+        <GateLog username={signedIn} onSignOut={signOut} />
+      </div>
+    );
   }
 
   if (!signedIn) {
@@ -806,7 +958,7 @@ export default function HireDesk() {
   }
 
   const sectionHead = (key: SectionKey, title: string, size: "lg" | "md" = "lg") => (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+    <div id={"sec-" + key} data-desk-section={key} className="flex scroll-mt-[110px] flex-wrap items-center gap-x-4 gap-y-1.5">
       {size === "lg" ? (
         <h2 className="text-[26px] font-bold tracking-[-0.02em]">{title}</h2>
       ) : (
@@ -887,7 +1039,46 @@ export default function HireDesk() {
         </button>
       </DeskHeader>
 
-      <main className="mx-auto box-border max-w-[1280px] px-[5.5%] pb-14 pt-7">
+      <div className="mx-auto box-border flex max-w-[1520px] items-start gap-6 px-[3%]">
+      {/* Left-hand menu (wide screens) */}
+      <nav aria-label="Hire desk sections" className="sticky top-[92px] hidden w-[210px] flex-none pt-7 lg:block">
+        <div className="max-h-[calc(100vh-110px)] overflow-y-auto rounded-xl border border-[#e5e5e5] bg-white p-2">
+          <strong className="block px-3 pb-1.5 pt-1 text-xs uppercase tracking-[2px] text-[#595959]">Menu</strong>
+          {menu.map(menuButton)}
+          <div className="my-2 border-t border-[#e5e5e5]" />
+          {menuExtras}
+        </div>
+      </nav>
+      <main className="box-border min-w-0 flex-1 pb-14 pt-7 lg:pr-[2%]">
+        {/* Menu button (phones and small screens) */}
+        <div className="sticky top-[77px] z-30 -mx-1 mb-3 lg:hidden">
+          <button
+            type="button"
+            aria-expanded={menuOpen}
+            onClick={() => setMenuOpen((v) => !v)}
+            className="flex min-h-[44px] w-full items-center justify-between rounded-xl border border-[#dadce0] bg-white px-4 text-sm font-bold shadow-sm"
+          >
+            <span>Menu{viewing ? ": " + (menu.find((m) => m.key === viewing)?.label || "") : view === "all" ? ": all sections" : ""}</span>
+            <span aria-hidden="true">{menuOpen ? "▲" : "▼"}</span>
+          </button>
+          {menuOpen && (
+            <div className="mt-1 max-h-[60vh] overflow-y-auto rounded-xl border border-[#dadce0] bg-white p-2 shadow-lg">
+              {menu.map(menuButton)}
+              <div className="my-2 border-t border-[#e5e5e5]" />
+              {menuExtras}
+            </div>
+          )}
+        </div>
+        {showGate && (
+          <section className={card + " mb-[22px] overflow-hidden"}>
+            <div className="flex justify-end px-4 pt-3">
+              <button type="button" onClick={() => setShowGate(false)} className={btnLight}>
+                Close gate log
+              </button>
+            </div>
+            <GateLog username={signedIn} />
+          </section>
+        )}
         <p className="mb-[18px] rounded-lg bg-[#e8f0fe] px-3.5 py-2.5 text-sm text-[#174ea6]">
           Confirm a booking only after the full amount is on the M-Pesa or bank statement. Prep and cleaning days are a
           planning guide; only the hire dates hold a vehicle.
@@ -914,7 +1105,9 @@ export default function HireDesk() {
               <div>
                 <h2 className="text-[22px] font-bold tracking-[-0.02em]">Team</h2>
                 <p className="mt-1 text-sm text-[#595959]">
-                  Add a username for someone else. They sign in on this same page and can confirm payments.
+                  Add a username for someone else. They sign in on this same page. Desk staff see the whole desk and can
+                  confirm payments. An Askari login only sees the gate log: the hire cars going out and coming back, to
+                  write down their mileage and fuel. It can't see prices, customers&apos; contact details or payments.
                 </p>
               </div>
               <button type="button" onClick={() => setShowTeam(false)} className={btnLight}>
@@ -923,10 +1116,11 @@ export default function HireDesk() {
             </div>
             {team.length > 0 && (
               <ul className="mt-3 flex flex-wrap gap-2">
-                {team.map((name) => (
-                  <li key={name} className="rounded-full border border-[#dadce0] px-3 py-1 text-sm">
-                    {name}
-                    {name === signedIn ? " (you)" : ""}
+                {team.map((member) => (
+                  <li key={member.username} className="rounded-full border border-[#dadce0] px-3 py-1 text-sm">
+                    {member.username}
+                    {member.username === signedIn ? " (you)" : ""}
+                    {member.role === "askari" && <span className="ml-1 font-bold text-[#174ea6]">· Askari, gate log only</span>}
                   </li>
                 ))}
               </ul>
@@ -956,6 +1150,19 @@ export default function HireDesk() {
                   className={input}
                 />
               </label>
+              <fieldset className="sm:col-span-3">
+                <legend className="mb-1.5 text-[13px] text-[#595959]">What they can see</legend>
+                <div className="flex flex-wrap gap-x-5 gap-y-1.5 text-sm">
+                  <label className="flex items-center gap-2">
+                    <input type="radio" name="memberRole" checked={memberRole === "staff"} onChange={() => setMemberRole("staff")} className="h-4 w-4" />
+                    Desk staff (the whole hire desk)
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <input type="radio" name="memberRole" checked={memberRole === "askari"} onChange={() => setMemberRole("askari")} className="h-4 w-4" />
+                    Askari (gate log only: mileage and fuel)
+                  </label>
+                </div>
+              </fieldset>
               <div className="sm:col-span-3">
                 <p className="text-[13px] text-[#595959]">
                   3 to 40 characters: letters, numbers, dots, underscores, or hyphens. Password at least 8 characters.
@@ -975,6 +1182,7 @@ export default function HireDesk() {
         )}
 
         {/* Overview */}
+        <div className={vis("overview").trim()}>
         <div className="mb-3">{sectionHead("overview", "Overview", "md")}</div>
         {open.overview && (
           <>
@@ -1034,9 +1242,10 @@ export default function HireDesk() {
             </div>
           </>
         )}
+        </div>
 
         {/* Booking calendar */}
-        <section className={card + " mt-[22px] p-[22px]"}>
+        <section className={card + " mt-[22px] p-[22px]" + vis("calendar")}>
           <div className="mb-4 flex flex-wrap items-end justify-between gap-x-7 gap-y-3.5">
             <div>
               <div className="flex flex-wrap items-center gap-3">
@@ -1053,7 +1262,8 @@ export default function HireDesk() {
                 {canUseCalendarLink(signedIn) && <DeskCalendarLink />}
               </div>
               <p className="mt-1 max-w-[760px] text-sm text-[#595959]">
-                Four weeks at a time. Use Earlier and Later to see past and future bookings. Vehicles with nothing booked in
+                Four weeks at a time. Use Earlier and Later, drag the calendar sideways, or scroll the mouse wheel over the
+                dates, to see past and future bookings. Vehicles with nothing booked in
                 the period shown are hidden until you choose to show them. Select a booking to see its details.
               </p>
             </div>
@@ -1156,8 +1366,13 @@ export default function HireDesk() {
                 </p>
               )}
               <div className="overflow-x-auto">
-                <div className="min-w-[980px] overflow-hidden rounded-lg border border-[#dadce0]">
-                  <div className="grid border-b border-[#dadce0] bg-white" style={{ gridTemplateColumns: "200px minmax(0, 1fr)" }}>
+                <div ref={calScroll.gridRef} className="min-w-[980px] cursor-grab overflow-hidden rounded-lg border border-[#dadce0]">
+                  <div
+                    ref={calScroll.headerRef}
+                    title="Scroll the mouse wheel here, or drag the calendar, to move through the days"
+                    className="grid border-b border-[#dadce0] bg-white"
+                    style={{ gridTemplateColumns: "200px minmax(0, 1fr)" }}
+                  >
                     <div className="self-end px-2.5 pb-2 text-[13px] font-bold">Vehicle</div>
                     <div className="grid" style={{ gridTemplateColumns: "repeat(" + WIN + ", minmax(0, 1fr))" }}>
                       {calDays.map((day) => (
@@ -1290,7 +1505,8 @@ export default function HireDesk() {
               <div className="mt-6">
                 <h3 className="text-lg font-bold">Availability by model</h3>
                 <p className="mb-3 mt-1 max-w-[760px] text-sm text-[#595959]">
-                  How many of each model are free on each day. Use Earlier, Later or Go to date to check any dates, for
+                  How many of each model are free on each day. Use Earlier, Later, Go to date, drag sideways or scroll the
+                  mouse wheel over the dates to check any dates, for
                   example while a customer is on the phone. Held and paid hires count as booked; quotes and prep or
                   cleaning days do not. Customers do not see this on the website.
                 </p>
@@ -1330,8 +1546,13 @@ export default function HireDesk() {
                   <Legend bg="#dadce0" h={16} label="None free" />
                 </div>
                 <div className="overflow-x-auto">
-                  <div className="min-w-[980px] overflow-hidden rounded-lg border border-[#dadce0]">
-                    <div className="grid border-b border-[#dadce0] bg-white" style={{ gridTemplateColumns: "200px minmax(0, 1fr)" }}>
+                  <div ref={availScroll.gridRef} className="min-w-[980px] cursor-grab overflow-hidden rounded-lg border border-[#dadce0]">
+                    <div
+                      ref={availScroll.headerRef}
+                      title="Scroll the mouse wheel here, or drag, to move through the days"
+                      className="grid border-b border-[#dadce0] bg-white"
+                      style={{ gridTemplateColumns: "200px minmax(0, 1fr)" }}
+                    >
                       <div className="self-end px-2.5 pb-2 text-[13px] font-bold">Model</div>
                       <div className="grid" style={{ gridTemplateColumns: "repeat(" + WIN + ", minmax(0, 1fr))" }}>
                         {availDays.map((day) => (
@@ -1595,6 +1816,12 @@ export default function HireDesk() {
                       {ksh(selected.total)}
                       {selected.deliveryManual ? " plus delivery" : ""}
                     </strong>
+                    {selected.priceSetBy && (
+                      <span className="block text-xs font-bold text-[#7a3e00]">
+                        Price set by hand by {selected.priceSetBy} (hire {ksh(selected.hireTotal)}
+                        {selected.insuranceTotal ? ", waiver " + ksh(selected.insuranceTotal) : ""})
+                      </span>
+                    )}
                   </Row>
                   {selected.status !== "cancelled" && (
                     <Row label={(selected.discount || 0) > 0 ? "" : "Discount"}>
@@ -1798,7 +2025,7 @@ export default function HireDesk() {
         )}
 
         {/* Bookings and payment status */}
-        <section className={card + " mt-[22px] p-[22px]"}>
+        <section className={card + " mt-[22px] p-[22px]" + vis("table")}>
           <div className="mb-3.5 flex flex-wrap items-end justify-between gap-x-7 gap-y-3">
             <div>
               {sectionHead("table", "Bookings and payment status")}
@@ -1902,7 +2129,7 @@ export default function HireDesk() {
         </section>
 
         {/* Payment codes */}
-        <section className={card + " mt-[22px] p-[22px]"}>
+        <section className={card + " mt-[22px] p-[22px]" + vis("payments")}>
           <div className="mb-3.5 flex flex-wrap items-end justify-between gap-x-7 gap-y-3">
             <div>
               {sectionHead("payments", "Payments")}
@@ -2038,7 +2265,7 @@ export default function HireDesk() {
 
 
         {/* Customer log */}
-        <section className={card + " mt-[22px] p-[22px]"}>
+        <section className={card + " mt-[22px] p-[22px]" + vis("customers")}>
           {sectionHead("customers", "Customer log")}
           <p className="mb-3.5 mt-1 max-w-[760px] text-sm text-[#595959]">
             Who hires from us, how often and how much. Customers are matched by mobile number. Open a customer to see
@@ -2058,7 +2285,7 @@ export default function HireDesk() {
 
         {/* Performance (owners only: Homer and James). The server checks this too. */}
         {canSeePerformance(signedIn) && (
-          <section className={card + " mt-[22px] p-[22px]"}>
+          <section className={card + " mt-[22px] p-[22px]" + vis("performance")}>
             {sectionHead("performance", "Performance")}
             <p className="mb-3.5 mt-1 max-w-[760px] text-sm text-[#595959]">
               Income, hire days and utilisation by month and by vehicle, against the 70% target. Only you and James can
@@ -2069,12 +2296,13 @@ export default function HireDesk() {
         )}
 
         {/* Vehicle records */}
-        <section className={card + " mt-[22px] p-[22px]"}>
+        <section className={card + " mt-[22px] p-[22px]" + vis("vehicles")}>
           {sectionHead("vehicles", "Vehicle records")}
           <p className="mb-3.5 mt-1 max-w-[760px] text-sm text-[#595959]">
             Make, plate, year, odometer, rates and condition notes for each vehicle, with what it is doing now. Open a
             vehicle and press Edit record to update it. When a vehicle comes back from a hire it is flagged until its record
-            is updated.
+            is updated. Past jobs lists every hire it has been out on, with fuel and mileage out and in, and notes; a
+            mileage-in reading higher than the odometer updates the odometer.
           </p>
           {open.vehicles && (
             <>
@@ -2248,6 +2476,19 @@ export default function HireDesk() {
                               {back ? "Update record" : "Edit record"}
                             </button>
                           </div>
+                          <DeskVehicleJobs
+                            vehicleId={vehicle.id}
+                            plate={vehicle.plate}
+                            onSaved={async (text, odometerChanged) => {
+                              setNotice(text);
+                              if (odometerChanged) await loadBookings();
+                            }}
+                            onOpenBooking={(bookingId) => {
+                              if (!bookings.some((b) => b.id === bookingId)) return false;
+                              pick(bookingId);
+                              return true;
+                            }}
+                          />
                         </div>
                       )}
                     </div>
@@ -2261,9 +2502,14 @@ export default function HireDesk() {
           )}
         </section>
 
-        <section className="mt-[22px] grid gap-[22px] [grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr))]">
+        <section
+          className={
+            "mt-[22px] grid gap-[22px] [grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr))]" +
+            (view === "all" || view === "compare" || view === "schedule" ? "" : " hidden")
+          }
+        >
           {/* Paid vs awaiting */}
-          <div className={card + " p-[22px]"}>
+          <div className={card + " p-[22px]" + vis("compare")}>
             {sectionHead("compare", "Awaiting payment vs paid in full")}
             <p className="mb-3.5 mt-1 text-sm text-[#595959]">Current and upcoming hires, by whether the full amount has arrived.</p>
             {open.compare && (
@@ -2302,7 +2548,7 @@ export default function HireDesk() {
           </div>
 
           {/* Cleaning schedule */}
-          <div className={card + " p-[22px]"}>
+          <div className={card + " p-[22px]" + vis("schedule")}>
             {sectionHead("schedule", "Cleaning and workshop schedule")}
             <p className="mb-3.5 mt-1 text-sm text-[#595959]">
               Next two weeks, in date order. Change the turnaround days on the calendar to see how it shifts.
@@ -2345,7 +2591,7 @@ export default function HireDesk() {
 
         {/* Discount codes: Homer and James only */}
         {canManageDiscountCodes(signedIn) && (
-          <section className={card + " mt-[22px] p-[22px]"}>
+          <section className={card + " mt-[22px] p-[22px]" + vis("codes")}>
             {sectionHead("codes", "Discount codes")}
             <p className="mb-3.5 mt-1 max-w-[760px] text-sm text-[#595959]">
               Write a code to share with a customer. They type it in at checkout on the hire page. Each code works once.
@@ -2355,7 +2601,7 @@ export default function HireDesk() {
         )}
 
         {/* Customer reviews */}
-        <section className={card + " mt-[22px] p-[22px]"}>
+        <section className={card + " mt-[22px] p-[22px]" + vis("reviews")}>
           {sectionHead("reviews", "Customer reviews")}
           <p className="mb-3.5 mt-1 max-w-[760px] text-sm text-[#595959]">
             Reviews customers leave after their hire. Approve a review to show it on the hire page, or hide it. To ask a
@@ -2367,6 +2613,7 @@ export default function HireDesk() {
           </div>
         </section>
       </main>
+      </div>
       {hover && <HoverCard hover={hover} booking={bookings.find((b) => b.id === hover.id) || null} fleetById={fleetById} today={today} />}
     </div>
   );

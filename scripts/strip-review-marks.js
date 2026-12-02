@@ -20,6 +20,9 @@ for (const file of files) {
   // Whole lines that only held removed wording (a list entry like  "⟪…⟫",) go completely.
   const after = before
     .replace(/^[ \t]*"⟪[^⟫]*⟫",?\n/gm, "")
+    // Drop removed wording. Where both sides had a space ("must ⟪be 25, ⟫hold"), keep one space between the words.
+    .replace(/(\S)( ?)⟪([^⟫]*)⟫( ?)(\S)/g, (_m, before, s1, removed, s2, after) =>
+      before + ((s1 || s2 || / $/.test(removed) || /^ /.test(removed)) && !/[.,;:!?)]/.test(after) ? " " : "") + after)
     .replace(/ ?⟪[^⟫]*⟫/g, "")
     .replace(/[⟦⟧]/g, "");
   fs.writeFileSync(file, after);

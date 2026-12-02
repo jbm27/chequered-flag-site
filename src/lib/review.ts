@@ -6,6 +6,7 @@
 // BEFORE GOING LIVE: set SHOW_REVIEW_CHANGES to false (or run scripts/strip-review-marks.js to remove the markers
 // from the wording for good). The live site never shows them anyway: Vercel sets VERCEL_ENV (and
 // NEXT_PUBLIC_VERCEL_ENV) to "production" there, and next.config.js turns that into REVIEW_HIDE.
+// On for agreement -g (hire days by calendar day, Homer 1 Dec 2026). Agreement -f was approved and merged in #30.
 export const SHOW_REVIEW_CHANGES =
   true && process.env.NEXT_PUBLIC_VERCEL_ENV !== "production" && process.env.REVIEW_HIDE !== "1";
 

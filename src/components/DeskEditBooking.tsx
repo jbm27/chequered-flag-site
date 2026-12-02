@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 import { mpesaCodeHint } from "../lib/payments";
 import DeskDrivers, { driversPayload, driversProblem, type DriverRow } from "./DeskDrivers";
+import PinPicker from "./PinPicker";
 import {
   dayNumber,
   exclusiveEnd,
@@ -10,10 +11,14 @@ import {
   HOURS,
   hireDays,
   hoursReason,
+  deskDeliveryQuote,
   ksh,
   outOfHours,
   PICKUP_LOCATIONS,
+  pinsFromDetail,
+  type Pin,
   type StaffBooking,
+  type VehicleCategory,
 } from "../lib/hire";
 
 // Staff form for correcting a booking that is already on the desk (Edit button in the booking panel).
@@ -26,6 +31,7 @@ type FleetRow = {
   modelId?: string;
   rate?: number;
   addon?: number;
+  category?: string;
 };
 
 const input = "h-10 w-full min-w-0 rounded-lg border border-[#c8c8c8] bg-white px-3 text-sm text-[#171717]";
@@ -40,6 +46,20 @@ const btnLight =
 function plural(n: number, word: string) {
   return n + " " + word + (n === 1 ? "" : "s");
 }
+
+// The addresses in a booking's pick-up/drop-off wording, to start the "Change pick-up or drop-off" form from.
+function addressesFrom(mode: string, summary: string) {
+  const delivered = /^Delivered to (.+?)(?:\. You return it to .*|, and collected from there.*|, and collected from (.+?))(?:\. Directions:.*)?$/.exec(summary);
+  const collected = /^Collect at .+?\. Collected from (.+?) at the end of the hire$/.exec(summary);
+  const pickup = mode === "deliver" || mode === "both" ? delivered?.[1] || "" : "";
+  const back = mode === "both" ? delivered?.[2] || delivered?.[1] || "" : mode === "collect" ? collected?.[1] || "" : "";
+  return { pickup, back };
+}
+
+const whole = (value: string) => {
+  const text = value.replace(/[,\s]/g, "");
+  return /^\d+$/.test(text) ? Number(text) : null;
+};
 
 // Notes added by the desk end with "Edited by … on …." or start with "Added on the desk by …";
 // those stamps are added again by the server, so they are not shown in the box.
@@ -66,10 +86,11 @@ export default function DeskEditBooking({
   onClose: () => void;
 }) {
   const models = useMemo(() => {
-    const seen = new Map<string, { id: string; name: string; rate: number; addon: number; ids: string[] }>();
+    const seen = new Map<string, { id: string; name: string; rate: number; addon: number; category: VehicleCategory; ids: string[] }>();
     for (const vehicle of fleet) {
       const id = vehicle.modelId || vehicle.model;
-      const entry = seen.get(id) || { id, name: vehicle.model, rate: vehicle.rate || 0, addon: vehicle.addon || 0, ids: [] };
+      const category = (vehicle.category === "suv" || vehicle.category === "4x4" ? vehicle.category : "saloon") as VehicleCategory;
+      const entry = seen.get(id) || { id, name: vehicle.model, rate: vehicle.rate || 0, addon: vehicle.addon || 0, category, ids: [] };
       entry.ids.push(vehicle.id);
       seen.set(id, entry);
     }
@@ -91,15 +112,41 @@ export default function DeskEditBooking({
   const [mpesaCode, setMpesaCode] = useState(booking.mpesaCode);
   const [paidSoFar, setPaidSoFar] = useState(String(booking.amountPaid || 0));
   const [staffNote, setStaffNote] = useState(editableNote(booking.staffNote));
-  const delivered = !booking.deliverySummary.startsWith("Collect at");
-  const feeEditable = booking.status !== "quote" && delivered && booking.deliveryFee !== null;
-  const [deliveryFee, setDeliveryFee] = useState(booking.deliveryFee === null ? "" : String(booking.deliveryFee));
+  const isQuote = booking.status === "quote";
+  const mode = booking.deliveryMode || (booking.deliverySummary.startsWith("Collect at") ? "none" : "deliver");
+  // Pick-up and drop-off: kept as they are (with any map pins) unless staff press "Change pick-up or drop-off".
+  const start = addressesFrom(mode, booking.deliverySummary);
+  const [placeEditing, setPlaceEditing] = useState(false);
+  const [pickupMode, setPickupMode] = useState<"branch" | "address">(start.pickup ? "address" : "branch");
+  const [pickupAddress, setPickupAddress] = useState(start.pickup);
+  const [returnMode, setReturnMode] = useState<"branch" | "address">(start.back ? "address" : "branch");
+  const [returnAddress, setReturnAddress] = useState(start.back);
+  // Map pins: the website booking's pins to start with; searched or dropped on the map when the places change.
+  const savedPins = pinsFromDetail(booking.deliveryDetail);
+  const [pickupPin, setPickupPin] = useState<Pin | null>(mode === "deliver" || mode === "both" ? savedPins.delivery : null);
+  const [returnPin, setReturnPin] = useState<Pin | null>(
+    mode === "both" ? savedPins.collection || savedPins.delivery : mode === "collect" ? savedPins.collection : null,
+  );
+  const [feeTouched, setFeeTouched] = useState(false);
+  const usesAddress = placeEditing ? pickupMode === "address" || returnMode === "address" : mode !== "none";
+  const delivered = mode !== "none";
+  const feeEditable = !isQuote && (placeEditing ? usesAddress : delivered && booking.deliveryFee !== null);
+  // Blank for a booking that had no delivery, so a new address always gets its charge typed in (0 if free).
+  const [deliveryFee, setDeliveryFee] = useState(booking.deliveryFee === null || mode === "none" ? "" : String(booking.deliveryFee));
+  // Price: the standard price follows the dates and model until staff type their own.
+  const [hireTouched, setHireTouched] = useState(Boolean(booking.priceSetBy));
+  const [hireText, setHireText] = useState(String(booking.hireTotal));
+  const [coverTouched, setCoverTouched] = useState(Boolean(booking.priceSetBy) && booking.insuranceTotal > 0);
+  const [coverText, setCoverText] = useState(String(booking.insuranceTotal));
+  const [totalDraft, setTotalDraft] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
   const model = models.find((item) => item.id === modelId) || models[0];
   const validDates = dayNumber(pickup) !== null && dayNumber(returnOn) !== null && returnOn >= pickup;
-  const days = validDates ? hireDays(pickup, returnOn) : 0;
+  // Unchanged dates and model keep the booking's stored days and price (the server does the same).
+  const unchanged = pickup === booking.pickup && returnOn === booking.returnOn && model?.name === booking.model;
+  const days = !validDates ? 0 : unchanged ? booking.days : hireDays(pickup, returnOn);
   const hours = outOfHours(pickup, returnOn, pickTime, retTime);
   const holdsVehicle = booking.status === "pending" || booking.status === "confirmed";
 
@@ -116,14 +163,36 @@ export default function DeskEditBooking({
     }).length;
   }, [model, holds, pickup, returnOn, validDates, booking.id, booking.vehicleId, booking.overlapApproved]);
 
-  const hireTotal = model ? days * model.rate : 0;
-  const coverTotal = model && insure ? days * model.addon : 0;
-  const fee = feeEditable ? Number(deliveryFee.replace(/,/g, "")) || 0 : booking.deliveryFee || 0;
+  const keepStored = unchanged && !booking.priceSetBy;
+  const standardHire = keepStored ? booking.hireTotal : model ? days * model.rate : 0;
+  const standardCover = !model || !insure ? 0 : keepStored && booking.insuranceTotal > 0 ? booking.insuranceTotal : days * model.addon;
+  const hireTotal = !isQuote && hireTouched ? whole(hireText) ?? 0 : standardHire;
+  const coverTotal = !insure ? 0 : !isQuote && coverTouched ? whole(coverText) ?? 0 : standardCover;
+  // Delivery and collection priced as the website does, from the map pins and the vehicle class. Kept as booked
+  // when nothing that affects it changes (same places, same vehicle class).
+  const needsDelivery = placeEditing ? pickupMode === "address" : mode === "deliver" || mode === "both";
+  const needsCollection = placeEditing ? returnMode === "address" : mode === "both" || mode === "collect";
+  const startCategory = models.find((item) => item.name === booking.model)?.category;
+  const sameDeliveryPrice = !placeEditing && model?.category === startCategory;
+  const quote =
+    model && (needsDelivery || needsCollection)
+      ? deskDeliveryQuote(model.category, needsDelivery ? pickupPin : false, needsCollection ? returnPin : false)
+      : null;
+  const standardFee: number | null = !(needsDelivery || needsCollection)
+    ? 0
+    : sameDeliveryPrice
+      ? booking.deliveryFee
+      : quote && quote.complete
+        ? quote.fee
+        : null;
+  const feeShown = feeTouched || standardFee === null ? deliveryFee : String(standardFee);
+  const fee = feeEditable ? whole(feeShown) ?? 0 : usesAddress ? booking.deliveryFee || 0 : 0;
   const discount = booking.discount || 0; // kept when the booking is edited; change it with Discount on the card
   const total = Math.max(0, hireTotal + coverTotal + fee - discount);
+  const handPriced = hireTotal !== standardHire || coverTotal !== standardCover || (feeEditable && standardFee !== null && fee !== standardFee);
   const paidText = paidSoFar.replace(/,/g, "").trim();
   const paidAmount = /^\d+$/.test(paidText) ? Number(paidText) : 0;
-  const unpricedDelivery = booking.deliveryManual || (delivered && booking.deliveryFee === null);
+  const unpricedDelivery = !placeEditing && (booking.deliveryManual || (delivered && booking.deliveryFee === null));
   const balance = Math.max(0, total - paidAmount);
 
   // Drivers and licences: only sent when changed here.
@@ -142,6 +211,13 @@ export default function DeskEditBooking({
     }
     if (!model) return setError("Choose a vehicle model.");
     if (!validDates) return setError("Choose valid dates.");
+    if (!isQuote && hireTouched && whole(hireText) === null) return setError("Enter the hire charge as a whole number of shillings.");
+    if (!isQuote && insure && coverTouched && whole(coverText) === null) return setError("Enter the waiver charge as a whole number of shillings.");
+    if (feeEditable && placeEditing && usesAddress && whole(feeShown) === null) {
+      return setError("Find the address on the map to work out the delivery charge, or type the charge (0 if it's free).");
+    }
+    if (placeEditing && pickupMode === "address" && pickupAddress.trim().length < 3) return setError("Enter the delivery address.");
+    if (placeEditing && returnMode === "address" && returnAddress.trim().length < 3) return setError("Enter the collection address.");
     if (holdsVehicle && freeCount === 0) return setError("No " + model.name + " is free for those dates.");
     setSaving(true);
     try {
@@ -173,8 +249,20 @@ export default function DeskEditBooking({
           oohNote,
           mpesaCode,
           staffNote,
-          deliveryFee: feeEditable ? deliveryFee : undefined,
+          deliveryFee: feeEditable ? feeShown : undefined,
           amountPaid: paidText || "0",
+          hireTotal: !isQuote && hireTouched ? String(hireTotal) : "",
+          insuranceTotal: !isQuote && insure && coverTouched ? String(coverTotal) : "",
+          place: placeEditing
+            ? {
+                pickupMode,
+                pickupAddress: pickupMode === "address" ? pickupAddress : "",
+                pickupPin: pickupMode === "address" ? pickupPin : null,
+                returnMode,
+                returnAddress: returnMode === "address" ? returnAddress : "",
+                returnPin: returnMode === "address" ? returnPin : null,
+              }
+            : undefined,
         }),
       });
       const body = await response.json();
@@ -193,9 +281,9 @@ export default function DeskEditBooking({
         <div>
           <h3 className="text-lg font-bold">Edit {booking.reference}</h3>
           <p className="mt-0.5 max-w-[640px] text-[13px] text-[#595959]">
-            Correct any details. If you change the dates or model, the desk checks a vehicle is free and recalculates
-            the total. The payment status stays the same. Update "Paid so far" when the customer pays part of the
-            balance.
+            Correct any details, including the price, the waiver and where the vehicle is picked up and dropped off.
+            If you change the dates or model, the desk checks a vehicle is free and recalculates the standard price.
+            The payment status stays the same. Update "Paid so far" when the customer pays part of the balance.
           </p>
         </div>
         <button type="button" onClick={onClose} className={btnLight}>
@@ -218,7 +306,7 @@ export default function DeskEditBooking({
         </div>
         <div>
           <label htmlFor="ebLoc" className={label}>
-            Pick-up location
+            Branch (pick-up and return)
           </label>
           <select id="ebLoc" value={location} onChange={(e) => setLocation(e.target.value)} className={input}>
             {PICKUP_LOCATIONS.map((item) => (
@@ -292,14 +380,6 @@ export default function DeskEditBooking({
           </label>
           <input id="ebPaid" inputMode="numeric" value={paidSoFar} onChange={(e) => setPaidSoFar(e.target.value)} className={input} />
         </div>
-        {feeEditable && (
-          <div>
-            <label htmlFor="ebFee" className={label}>
-              Delivery charge (KSh)
-            </label>
-            <input id="ebFee" inputMode="numeric" value={deliveryFee} onChange={(e) => setDeliveryFee(e.target.value)} className={input} />
-          </div>
-        )}
         <div className="sm:col-span-2">
           <label htmlFor="ebNote" className={label}>
             Note for the file
@@ -327,12 +407,193 @@ export default function DeskEditBooking({
         </div>
       )}
 
-      {model && model.addon > 0 && (
-        <label className="mt-3.5 flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={insure} onChange={(e) => setInsure(e.target.checked)} className="h-5 w-5" />
-          Collision damage waiver ({ksh(model.addon)}/day)
-        </label>
-      )}
+      {/* Pick-up and drop-off */}
+      <div className="mt-3.5 rounded-lg border border-[#e5e5e5] bg-[#fafaf8] p-3.5">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0">
+            <strong className="block text-sm">Pick-up and drop-off</strong>
+            {!placeEditing && <p className="mt-0.5 text-[13px] text-[#3f3f3f]">{booking.deliverySummary}</p>}
+          </div>
+          {!isQuote && (
+            <button type="button" onClick={() => setPlaceEditing(!placeEditing)} className={btnLight}>
+              {placeEditing ? "Keep as it was" : "Change pick-up or drop-off"}
+            </button>
+          )}
+        </div>
+        {placeEditing && (
+          <div className="mt-3 grid gap-3.5 [grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr))]">
+            {(
+              [
+                ["Pick-up", pickupMode, setPickupMode, pickupAddress, setPickupAddress, "Collect from the " + location + " branch", "Deliver to an address", "ebPickAddr", "Delivery address", pickupPin, setPickupPin, "ebd"],
+                ["Drop-off", returnMode, setReturnMode, returnAddress, setReturnAddress, "Return to the " + location + " branch", "Collect from an address", "ebRetAddr", "Collection address", returnPin, setReturnPin, "ebc"],
+              ] as const
+            ).map(([title, value, setValue, addr, setAddr, branchText, addressText, id, addrLabel, pin, setPin, pinId]) => (
+              <fieldset key={title} className="min-w-0">
+                <legend className={label}>{title}</legend>
+                <label className="flex items-center gap-2 text-sm">
+                  <input type="radio" name={id} checked={value === "branch"} onChange={() => setValue("branch")} className="h-4 w-4" />
+                  {branchText}
+                </label>
+                <label className="mt-1 flex items-center gap-2 text-sm">
+                  <input type="radio" name={id} checked={value === "address"} onChange={() => setValue("address")} className="h-4 w-4" />
+                  {addressText}
+                </label>
+                {value === "address" && (
+                  <div className="mt-2">
+                    <label htmlFor={id} className={label}>
+                      {addrLabel}
+                    </label>
+                    <input id={id} value={addr} onChange={(e) => setAddr(e.target.value)} placeholder="e.g. Westlands, Mpaka Road, Apartment 4B" className={input} />
+                    <div className="mt-2 rounded-lg border border-[#e5e5e5] bg-white p-2.5">
+                      <PinPicker
+                        idPrefix={pinId}
+                        searchLabel={"Find the " + addrLabel.toLowerCase() + " on the map (works out the charge)"}
+                        placeholder="Address, area or landmark, e.g. Village Market, Gigiri"
+                        pin={pin}
+                        onChange={(point, name) => {
+                          setPin(point);
+                          setAddr(name);
+                          setFeeTouched(false);
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </fieldset>
+            ))}
+            {booking.deliveryDetail && (
+              <p className="text-xs text-[#595959] sm:col-span-2">Saving a change here replaces the map pin and directions from the website booking.</p>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Price */}
+      <div className="mt-3.5 rounded-lg border border-[#e5e5e5] bg-[#fafaf8] p-3.5">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <strong className="block text-sm">Price</strong>
+            <p className="mt-0.5 text-[13px] text-[#595959]">
+              {isQuote
+                ? "The price is set when you hold the quote."
+                : "Change any amount, or type the total and the hire charge adjusts. Standard: " +
+                  (model ? plural(days, "day") + " × " + ksh(model.rate) + " = " + ksh(standardHire) : "") +
+                  (insure && model ? ", waiver " + ksh(standardCover) : "") +
+                  "."}
+            </p>
+          </div>
+          {!isQuote && handPriced && (
+            <button
+              type="button"
+              onClick={() => {
+                setHireTouched(false);
+                setCoverTouched(false);
+                setFeeTouched(false);
+                setTotalDraft(null);
+              }}
+              className={btnLight}
+            >
+              Use standard price
+            </button>
+          )}
+        </div>
+        {model && model.addon > 0 && (
+          <label className="mt-2.5 flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={insure} onChange={(e) => setInsure(e.target.checked)} className="h-5 w-5" />
+            Collision damage waiver (standard {ksh(model.addon)}/day)
+          </label>
+        )}
+        {!isQuote && (
+          <div className="mt-3 grid gap-3 [grid-template-columns:repeat(auto-fit,minmax(150px,1fr))]">
+            <div>
+              <label htmlFor="ebHire" className={label}>
+                Hire charge (KSh)
+              </label>
+              <input
+                id="ebHire"
+                inputMode="numeric"
+                value={hireTouched ? hireText : String(standardHire)}
+                onChange={(e) => {
+                  setHireTouched(true);
+                  setHireText(e.target.value);
+                }}
+                className={input}
+              />
+            </div>
+            {insure && (
+              <div>
+                <label htmlFor="ebCover" className={label}>
+                  Waiver charge (KSh)
+                </label>
+                <input
+                  id="ebCover"
+                  inputMode="numeric"
+                  value={coverTouched ? coverText : String(standardCover)}
+                  onChange={(e) => {
+                    setCoverTouched(true);
+                    setCoverText(e.target.value);
+                  }}
+                  className={input}
+                />
+              </div>
+            )}
+            {feeEditable && (
+              <div>
+                <label htmlFor="ebFee" className={label}>
+                  Delivery and collection (KSh)
+                </label>
+                <input
+                  id="ebFee"
+                  inputMode="numeric"
+                  value={feeShown}
+                  onChange={(e) => {
+                    setFeeTouched(true);
+                    setDeliveryFee(e.target.value);
+                  }}
+                  placeholder="0 if free"
+                  className={input}
+                />
+              </div>
+            )}
+            {discount > 0 && (
+              <div>
+                <span className={label}>Discount (change it with Discount on the booking)</span>
+                <span className="flex h-10 items-center text-sm font-bold">−{ksh(discount)}</span>
+              </div>
+            )}
+            <div>
+              <label htmlFor="ebTotal" className={label}>
+                Total price (KSh)
+              </label>
+              <input
+                id="ebTotal"
+                inputMode="numeric"
+                value={totalDraft ?? String(total)}
+                onChange={(e) => {
+                  setTotalDraft(e.target.value);
+                  const typedTotal = whole(e.target.value);
+                  if (typedTotal !== null) {
+                    setHireTouched(true);
+                    setHireText(String(Math.max(0, typedTotal - coverTotal - fee + discount)));
+                  }
+                }}
+                onBlur={() => setTotalDraft(null)}
+                className={input + " font-bold"}
+              />
+            </div>
+          </div>
+        )}
+        {!isQuote && feeEditable && quote && !sameDeliveryPrice && (
+          <p className={"mt-2 text-xs " + (quote.complete ? "text-[#3f3f3f]" : "font-bold text-[#7a3e00]")}>
+            {quote.complete
+              ? "Delivery charge worked out as on the website: " + quote.breakdown + ". Total " + ksh(quote.fee) + "."
+              : "Find each address on the map to work out the delivery charge as on the website, or type the charge."}
+          </p>
+        )}
+        {!isQuote && handPriced && (
+          <p className="mt-2 text-xs font-bold text-[#7a3e00]">Price set by hand. It stays as typed if you change the dates or model.</p>
+        )}
+      </div>
 
       {booking.status !== "cancelled" && (
         <DeskDrivers

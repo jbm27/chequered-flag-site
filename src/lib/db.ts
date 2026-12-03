@@ -246,6 +246,21 @@ async function setup() {
       CONSTRAINT reviews_status_check CHECK (status IN ('requested', 'skipped', 'pending', 'approved', 'hidden')),
       CONSTRAINT reviews_rating_check CHECK (rating IS NULL OR rating BETWEEN 1 AND 5)
     );
+    -- Private feedback (Homer, 3 Dec 2026): sent from /feedback, the link staff give a customer who has had a problem.
+    -- Only seen on the hire desk; never published on the website and never sent to Google.
+    CREATE TABLE IF NOT EXISTS customer_feedback (
+      id uuid PRIMARY KEY,
+      name text NOT NULL DEFAULT '',
+      contact text NOT NULL DEFAULT '',
+      reference text NOT NULL DEFAULT '',
+      rating integer CHECK (rating IS NULL OR rating BETWEEN 1 AND 5),
+      message text NOT NULL,
+      sender_hash text NOT NULL DEFAULT '',
+      created_at timestamptz NOT NULL DEFAULT now(),
+      handled_at timestamptz,
+      handled_by text NOT NULL DEFAULT '',
+      handled_note text NOT NULL DEFAULT ''
+    );
     -- Vehicle records that staff keep up to date on the desk (odometer, year, condition notes).
     -- updated_at is also how the desk knows a vehicle has been checked since it last came back from a hire.
     CREATE TABLE IF NOT EXISTS vehicle_records (
@@ -2120,6 +2135,21 @@ export async function reviewLinkFor(bookingId: string) {
   return { path: "/review?ref=" + encodeURIComponent(row.reference) + "&t=" + encodeURIComponent(row.token), status: row.status };
 }
 
+// The gate log (Ken / front desk): the private review link for a hire in the gate list (collected by today, held or
+// paid), so it can be sent to the customer. No prices or contact details are returned.
+export async function gateReviewLink(bookingId: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That hire was not found.", 404);
+  const found = await db.query(
+    `SELECT 1 FROM bookings WHERE id = $1 AND status IN ('pending', 'confirmed') AND pickup_on <= $2::date`,
+    [bookingId, todayNairobi()],
+  );
+  if (!found.rowCount) throw staffError("A review link can only be sent once the hire has started.", 404);
+  return reviewLinkFor(bookingId);
+}
+
 // Public: approved reviews for the hire page (display name only, no booking details).
 export async function publishedReviews() {
   await ensureReady();
@@ -2542,6 +2572,91 @@ export async function saveGateLog(raw: { bookingId?: unknown; stage?: unknown; k
     },
     by,
   );
+}
+
+// ---------- Private feedback (/feedback) ----------
+
+export type CustomerFeedback = {
+  id: string;
+  name: string;
+  contact: string;
+  reference: string;
+  rating: number | null;
+  message: string;
+  createdAt: string;
+  handledAt: string;
+  handledBy: string;
+  handledNote: string;
+};
+
+// A customer sends private feedback. senderKey is a hash of their connection, used only to stop floods
+// (at most 5 messages an hour from one connection); nothing else about them is kept.
+export async function saveCustomerFeedback(
+  raw: { name?: unknown; contact?: unknown; reference?: unknown; rating?: unknown; message?: unknown },
+  senderKey: string,
+) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const text = (value: unknown, max: number) => String(value ?? "").replace(/\r/g, "").trim().slice(0, max);
+  const message = text(raw.message, 3000);
+  if (message.length < 3) throw staffError("Please tell us what happened.", 400);
+  const ratingNumber = Number(raw.rating);
+  const rating = Number.isInteger(ratingNumber) && ratingNumber >= 1 && ratingNumber <= 5 ? ratingNumber : null;
+  const reference = text(raw.reference, 20).toUpperCase().replace(/[^A-Z0-9-]/g, "");
+  const recent = await db.query<{ n: number }>(
+    `SELECT COUNT(*)::int AS n FROM customer_feedback WHERE sender_hash = $1 AND created_at > now() - interval '1 hour'`,
+    [senderKey],
+  );
+  if (recent.rows[0].n >= 5) throw staffError("Thank you, we've received your messages. Please call us if it's urgent.", 429);
+  await db.query(
+    `INSERT INTO customer_feedback (id, name, contact, reference, rating, message, sender_hash) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [crypto.randomUUID(), text(raw.name, 120).replace(/\s+/g, " "), text(raw.contact, 160).replace(/\s+/g, " "), reference, rating, message, senderKey],
+  );
+  return { ok: true };
+}
+
+export async function listCustomerFeedback(): Promise<CustomerFeedback[]> {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const result = await db.query<{
+    id: string; name: string; contact: string; reference: string; rating: number | null; message: string;
+    created_at: Date; handled_at: Date | null; handled_by: string; handled_note: string;
+  }>(
+    `SELECT id::text, name, contact, reference, rating, message, created_at, handled_at, handled_by, handled_note
+     FROM customer_feedback ORDER BY (handled_at IS NULL) DESC, created_at DESC LIMIT 300`,
+  );
+  return result.rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    contact: row.contact,
+    reference: row.reference,
+    rating: row.rating === null ? null : Number(row.rating),
+    message: row.message,
+    createdAt: new Date(row.created_at).toISOString(),
+    handledAt: row.handled_at ? new Date(row.handled_at).toISOString() : "",
+    handledBy: row.handled_by,
+    handledNote: row.handled_note,
+  }));
+}
+
+// Staff mark feedback as dealt with (with an optional note of what was done), or open it again.
+export async function markCustomerFeedback(id: string, handled: boolean, note: unknown, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(id)) throw staffError("That message was not found.", 404);
+  const result = await db.query(
+    `UPDATE customer_feedback
+     SET handled_at = CASE WHEN $2 THEN now() ELSE NULL END,
+         handled_by = CASE WHEN $2 THEN $3 ELSE '' END,
+         handled_note = CASE WHEN $2 THEN $4 ELSE '' END
+     WHERE id = $1`,
+    [id, handled, by.slice(0, 60), String(note ?? "").replace(/\s+/g, " ").trim().slice(0, 500)],
+  );
+  if (result.rowCount !== 1) throw staffError("That message was not found.", 404);
+  return { ok: true };
 }
 
 // Staff only: the licence photos, drivers and signature saved with a booking.

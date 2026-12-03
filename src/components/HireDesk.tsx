@@ -13,6 +13,7 @@ import DeskDiscount from "./DeskDiscount";
 import DeskAllocate from "./DeskAllocate";
 import { clashesFor } from "./DeskPlateChoice";
 import DeskReviews, { AskForReview } from "./DeskReviews";
+import DeskFeedback from "./DeskFeedback";
 import DeskDiscountCodes from "./DeskDiscountCodes";
 import { useCalendarScroll } from "./useCalendarScroll";
 import { bookingCodes, duplicateCodes, looksLikeMpesaCode, normaliseCode } from "../lib/payments";
@@ -2605,10 +2606,12 @@ export default function HireDesk() {
           {sectionHead("reviews", "Customer reviews")}
           <p className="mb-3.5 mt-1 max-w-[760px] text-sm text-[#595959]">
             Reviews customers leave after their hire. Approve a review to show it on the hire page, or hide it. To ask a
-            customer for a review, open their booking and press Ask for a review.
+            customer for a review, open their booking and press Ask for a review. The links below are for sending to
+            customers: private feedback (only comes here) and our Google review page.
           </p>
           {/* Always mounted so the header can show how many are waiting; the list only shows when opened. */}
           <div hidden={!open.reviews}>
+            {open.reviews && <DeskFeedback />}
             <DeskReviews onOpenBooking={pick} onCount={setReviewsWaiting} />
           </div>
         </section>

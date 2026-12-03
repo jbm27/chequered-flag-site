@@ -2066,6 +2066,21 @@ export async function reviewLinkFor(bookingId: string) {
   return { path: "/review?ref=" + encodeURIComponent(row.reference) + "&t=" + encodeURIComponent(row.token), status: row.status };
 }
 
+// The gate log (Ken / front desk): the private review link for a hire in the gate list (collected by today, held or
+// paid), so it can be sent to the customer. No prices or contact details are returned.
+export async function gateReviewLink(bookingId: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That hire was not found.", 404);
+  const found = await db.query(
+    `SELECT 1 FROM bookings WHERE id = $1 AND status IN ('pending', 'confirmed') AND pickup_on <= $2::date`,
+    [bookingId, todayNairobi()],
+  );
+  if (!found.rowCount) throw staffError("A review link can only be sent once the hire has started.", 404);
+  return reviewLinkFor(bookingId);
+}
+
 // Public: approved reviews for the hire page (display name only, no booking details).
 export async function publishedReviews() {
   await ensureReady();

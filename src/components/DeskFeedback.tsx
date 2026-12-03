@@ -12,7 +12,7 @@ import type { CustomerFeedback } from "../lib/db";
 
 const btn = "inline-flex min-h-[34px] items-center rounded-lg border border-[#dadce0] bg-white px-3 text-[13px] font-bold hover:bg-[#f5f5f3]";
 
-function LinkRow({ title, help, path, message }: { title: string; help: string; path: string; message: string }) {
+export function LinkRow({ title, help, path, message }: { title: string; help: string; path: string; message: string }) {
   const [copied, setCopied] = useState(false);
   const [origin, setOrigin] = useState("");
   useEffect(() => setOrigin(window.location.origin), []);

@@ -42,7 +42,9 @@ export async function POST(request: Request) {
         pickTime: String(body.pickTime ?? ""),
         retTime: String(body.retTime ?? ""),
         location: String(body.location ?? ""),
-        delivery: String(body.delivery ?? "none"),
+        // With pick-up and drop-off chosen on the desk (place), the booking is priced and held straight away;
+        // without it, the old delivery quote flow is kept.
+        delivery: body.place ? "none" : String(body.delivery ?? "none"),
         placeId: "",
         address: String(body.address ?? ""),
         directions: "",
@@ -55,7 +57,18 @@ export async function POST(request: Request) {
         mpesaCode: String(body.mpesaCode ?? ""),
         terms: Boolean(body.terms),
       },
-      { confirmed: Boolean(body.paid), staffNote, emailOptional: true, amountPaid: body.amountPaid, vehicleId: vehicleId || undefined, overlap },
+      {
+        confirmed: Boolean(body.paid),
+        staffNote,
+        emailOptional: true,
+        amountPaid: body.amountPaid,
+        vehicleId: vehicleId || undefined,
+        overlap,
+        deskPlaces:
+          body.place && typeof body.place === "object"
+            ? { place: body.place as Record<string, unknown>, fee: body.deliveryFee, by: staff.username }
+            : undefined,
+      },
     );
     return NextResponse.json(result, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {

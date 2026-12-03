@@ -98,7 +98,7 @@ export default function DeskFeedback() {
           title="Google review link"
           help={
             GOOGLE_REVIEW_URL
-              ? "Opens our Google review page."
+              ? "Opens our Google page, where customers can press Write a review."
               : "Our Google review page isn't added yet: until it is, this link shows a short note. Send Homer the link from Google Business Profile → Ask for reviews."
           }
           path="/google-review"

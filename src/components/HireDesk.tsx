@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { addDays, balanceOf, dayNumber, exclusiveEnd, formatDay, ksh, todayNairobi, type PublicBookingResult, type StaffBooking } from "../lib/hire";
+import { addDays, balanceOf, dayNumber, exclusiveEnd, formatDay, ksh, todayNairobi, type PublicBookingResult, type StaffBooking, type VehicleCategory } from "../lib/hire";
 import DeskAddBooking from "./DeskAddBooking";
 import DeskEditBooking from "./DeskEditBooking";
 import DeskVehicleEdit from "./DeskVehicleEdit";
@@ -23,6 +23,7 @@ import { canManageDiscountCodes, canSeePerformance, canUseCalendarLink } from ".
 import DeskDocuments from "./DeskDocuments";
 import WorkshopHistory from "./WorkshopHistory";
 import GateLog from "./GateLog";
+import DeskQuoteDelivery from "./DeskQuoteDelivery";
 
 // Staff desk laid out like Homer's fleet dashboard design (V1.5).
 // It only uses the data and actions the desk already had: bookings, the fleet list, staff logins,
@@ -505,7 +506,12 @@ export default function HireDesk() {
       deliveryFee = deliveryFee.trim().replace(/,/g, "");
       if (!/^\d+$/.test(deliveryFee) || Number(deliveryFee) > 500000) {
         setNotice("");
-        setMessage("Enter the delivery charge as a whole number of shillings. Use 0 if there is no delivery charge.");
+        setMessage("Enter the delivery charge first (in the yellow box), as a whole number of shillings. Use 0 if there is no delivery charge.");
+        setDetailOpen(true);
+        window.setTimeout(() => {
+          document.getElementById("quote-delivery-" + booking.id)?.scrollIntoView({ behavior: "smooth", block: "center" });
+          document.getElementById("quote-fee-" + booking.id)?.focus({ preventScroll: true });
+        }, 80);
         return;
       }
     }
@@ -1628,6 +1634,26 @@ export default function HireDesk() {
         {/* Booking detail */}
         {selected && (
           <section id="booking-detail" className={card + " mt-[22px] scroll-mt-28 p-[22px]"}>
+            {selected.status === "quote" && needsDeliveryPrice(selected) && (
+              <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#e6c97a] bg-[#fff8e1] px-3.5 py-2.5 text-sm text-[#5f4b00]">
+                <span>
+                  <strong>Delivery quote, not held yet.</strong> Set the delivery charge, then press Hold the vehicle.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDetailOpen(true);
+                    window.setTimeout(() => {
+                      document.getElementById("quote-delivery-" + selected.id)?.scrollIntoView({ behavior: "smooth", block: "center" });
+                      document.getElementById("quote-fee-" + selected.id)?.focus({ preventScroll: true });
+                    }, 80);
+                  }}
+                  className={btnLight}
+                >
+                  Set the delivery charge
+                </button>
+              </div>
+            )}
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <div className="text-[13px] font-bold uppercase tracking-[2px] text-[#595959]">Booking {selected.reference}</div>
@@ -1898,15 +1924,12 @@ export default function HireDesk() {
                         />
                       </label>
                       {selected.status === "quote" && needsDeliveryPrice(selected) && (
-                        <label className="block text-sm">
-                          <span className="mb-1 block text-[13px] text-[#595959]">Delivery charge (KSh). Use 0 if there is none.</span>
-                          <input
-                            inputMode="numeric"
-                            value={fees[selected.id] || ""}
-                            onChange={(e) => setFees((cur) => ({ ...cur, [selected.id]: e.target.value }))}
-                            className={input}
-                          />
-                        </label>
+                        <DeskQuoteDelivery
+                          booking={selected}
+                          category={(fleet.find((v) => v.model === selected.model)?.category as VehicleCategory) || "saloon"}
+                          value={fees[selected.id] || ""}
+                          onChange={(value) => setFees((cur) => ({ ...cur, [selected.id]: value }))}
+                        />
                       )}
                       <div className="flex flex-wrap gap-2">
                         {selected.status === "pending" && (

@@ -38,6 +38,7 @@ import {
   type PublicModelCard,
   type PaymentEntry,
   type StaffBooking,
+  type VehicleCategory,
   ksh,
   deskDeliveryQuote,
 } from "./hire";
@@ -244,6 +245,21 @@ async function setup() {
       decided_by text NOT NULL DEFAULT '',
       CONSTRAINT reviews_status_check CHECK (status IN ('requested', 'skipped', 'pending', 'approved', 'hidden')),
       CONSTRAINT reviews_rating_check CHECK (rating IS NULL OR rating BETWEEN 1 AND 5)
+    );
+    -- Private feedback (Homer, 3 Dec 2026): sent from /feedback, the link staff give a customer who has had a problem.
+    -- Only seen on the hire desk; never published on the website and never sent to Google.
+    CREATE TABLE IF NOT EXISTS customer_feedback (
+      id uuid PRIMARY KEY,
+      name text NOT NULL DEFAULT '',
+      contact text NOT NULL DEFAULT '',
+      reference text NOT NULL DEFAULT '',
+      rating integer CHECK (rating IS NULL OR rating BETWEEN 1 AND 5),
+      message text NOT NULL,
+      sender_hash text NOT NULL DEFAULT '',
+      created_at timestamptz NOT NULL DEFAULT now(),
+      handled_at timestamptz,
+      handled_by text NOT NULL DEFAULT '',
+      handled_note text NOT NULL DEFAULT ''
     );
     -- Vehicle records that staff keep up to date on the desk (odometer, year, condition notes).
     -- updated_at is also how the desk knows a vehicle has been checked since it last came back from a hire.
@@ -645,6 +661,9 @@ export async function createBooking(
     // Desk only: a chosen number plate, and an approved overlap (who and why) if that vehicle is already booked.
     vehicleId?: string;
     overlap?: { by: string; note: string };
+    // Desk only (Add booking): pick-up and drop-off at the branch or an address, priced as on the website from the
+    // map pins unless a charge is typed. The booking is created with these places and holds a vehicle straight away.
+    deskPlaces?: { place: DeskPlaceInput; fee?: unknown; by: string };
   },
 ): Promise<PublicBookingResult> {
   await ensureReady();
@@ -659,6 +678,25 @@ export async function createBooking(
     throw error;
   }
   const booking = assessed.booking;
+  // Desk places: the delivery wording, details and charge, added to the price before it is saved.
+  let desk: { mode: string; summary: string; detail: string; fee: number | null } | null = null;
+  if (opts?.deskPlaces && model && !booking.manual) {
+    const details = deskPlaceDetails(booking.location, model.category, opts.deskPlaces.place, opts.deskPlaces.by);
+    let fee: number | null = null;
+    if (details.mode !== "none") {
+      const typed = opts.deskPlaces.fee;
+      if (typed !== undefined && typed !== null && String(typed).trim() !== "") {
+        fee = wholeShillings(typed);
+        if (fee === null) throw staffError("Enter the delivery charge as a whole number of shillings.", 400);
+      } else if (details.quote?.complete) {
+        fee = details.quote.fee;
+      } else {
+        throw staffError("Find the address on the map to work out the delivery charge, or type the charge (0 if it's free).", 400);
+      }
+    }
+    desk = { mode: details.mode, summary: details.summary, detail: details.detail, fee };
+    booking.total += fee || 0;
+  }
   let amountPaid = 0;
   if (opts?.confirmed && !booking.manual) {
     amountPaid = booking.total;
@@ -766,15 +804,15 @@ export async function createBooking(
             booking.pickTime,
             booking.retTime,
             booking.location,
-            booking.delivery.mode,
-            booking.delivery.summary,
-            deliveryDetail(booking),
+            desk ? desk.mode : booking.delivery.mode,
+            desk ? desk.summary : booking.delivery.summary,
+            desk ? desk.detail : deliveryDetail(booking),
             booking.manual,
             booking.days,
             booking.model.rate,
             booking.hireTotal,
             booking.insuranceTotal,
-            booking.manual ? null : booking.delivery.fee,
+            booking.manual ? null : desk ? desk.fee : booking.delivery.fee,
             total,
             booking.ooh.any,
             booking.oohNote,
@@ -876,10 +914,10 @@ export async function createBooking(
       retTime: booking.retTime,
       days: booking.days,
       location: booking.location,
-      summary: booking.delivery.summary,
+      summary: desk ? desk.summary : booking.delivery.summary,
       hireTotal: booking.hireTotal,
       insuranceTotal: booking.insuranceTotal,
-      deliveryFee: booking.manual ? null : booking.delivery.fee,
+      deliveryFee: booking.manual ? null : desk ? desk.fee : booking.delivery.fee,
       total,
       discount,
       email: booking.customer.email,
@@ -1122,9 +1160,11 @@ export type BookingEdit = {
 };
 
 // The pick-up and drop-off wording for a booking whose places were set on the desk.
-function deskPlaces(location: string, pickupAddress: string, returnAddress: string) {
+// differentSpots: the two map pins are more than about 100 m apart, so it isn't "collected from there" even if the
+// addresses read the same (for example two pins both named "Pinned location").
+function deskPlaces(location: string, pickupAddress: string, returnAddress: string, differentSpots = false) {
   if (pickupAddress && returnAddress) {
-    const same = pickupAddress.toLowerCase() === returnAddress.toLowerCase();
+    const same = !differentSpots && pickupAddress.toLowerCase() === returnAddress.toLowerCase();
     return {
       mode: "both",
       summary: "Delivered to " + pickupAddress + (same ? ", and collected from there" : ", and collected from " + returnAddress),
@@ -1133,6 +1173,50 @@ function deskPlaces(location: string, pickupAddress: string, returnAddress: stri
   if (pickupAddress) return { mode: "deliver", summary: "Delivered to " + pickupAddress + ". You return it to " + location };
   if (returnAddress) return { mode: "collect", summary: "Collect at " + location + ". Collected from " + returnAddress + " at the end of the hire" };
   return { mode: "none", summary: "Collect at " + location };
+}
+
+// True when both map pins are set and more than about 100 m apart.
+function pinsApart(a: { lat: number; lng: number } | null, b: { lat: number; lng: number } | null) {
+  if (!a || !b) return false;
+  return Math.abs(a.lat - b.lat) > 0.001 || Math.abs(a.lng - b.lng) > 0.001;
+}
+
+type DeskPlaceInput = { pickupMode?: unknown; pickupAddress?: unknown; pickupPin?: unknown; returnMode?: unknown; returnAddress?: unknown; returnPin?: unknown };
+
+// Pick-up and drop-off chosen on the desk (Add booking), priced as on the website from the map pins.
+// The details are saved in the same format as the website and the desk's Edit ("Pin: …", "Collection pin: …").
+function deskPlaceDetails(location: string, category: VehicleCategory, place: DeskPlaceInput, by: string) {
+  const text = (value: unknown) => String(value ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+  const address = (mode: unknown, value: unknown, what: string) => {
+    if (mode !== "address") return "";
+    const value2 = text(value);
+    if (value2.length < 3) throw staffError("Enter the " + what + " address.", 400);
+    return value2;
+  };
+  const pinOf = (value: unknown) => {
+    const v = (value || {}) as { lat?: unknown; lng?: unknown };
+    const lat = Number(v.lat);
+    const lng = Number(v.lng);
+    return Number.isFinite(lat) && Number.isFinite(lng) && lat > -5.5 && lat < 5.5 && lng > 33 && lng < 42.5 ? { lat, lng } : null;
+  };
+  const pickupAddress = address(place.pickupMode, place.pickupAddress, "delivery");
+  const returnAddress = address(place.returnMode, place.returnAddress, "collection");
+  const pickupPin = pickupAddress ? pinOf(place.pickupPin) : null;
+  const returnPin = returnAddress ? pinOf(place.returnPin) : null;
+  const places = deskPlaces(location, pickupAddress, returnAddress, pinsApart(pickupPin, returnPin));
+  const quote = places.mode === "none" ? null : deskDeliveryQuote(category, pickupAddress ? pickupPin : false, returnAddress ? returnPin : false);
+  const pinText = (label: string, pin: { lat: number; lng: number } | null) =>
+    pin ? "\n" + label + ": " + pin.lat.toFixed(5) + ", " + pin.lng.toFixed(5) : "";
+  const detail =
+    places.mode === "none"
+      ? ""
+      : "Set on the desk by " + by.slice(0, 60) + " on " + todayNairobi() + "." +
+        (pickupAddress ? "\nDelivery to: " + pickupAddress : "") +
+        pinText("Pin", pickupPin) +
+        (returnAddress ? "\nCollection from: " + returnAddress : "") +
+        pinText("Collection pin", returnPin) +
+        (quote && quote.complete ? "\n" + quote.breakdown : "");
+  return { mode: places.mode, summary: places.summary, detail, quote };
 }
 
 // Staff correct a booking on the desk. Dates, times, model, customer details, the collision damage waiver, the M-Pesa code,
@@ -1235,7 +1319,7 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
       };
       pickupPinValue = pickupAddress ? pinOf(raw.place.pickupPin) : null;
       returnPinValue = returnAddress ? pinOf(raw.place.returnPin) : null;
-      const places = deskPlaces(location, pickupAddress, returnAddress);
+      const places = deskPlaces(location, pickupAddress, returnAddress, pinsApart(pickupPinValue, returnPinValue));
       deliveryMode = places.mode;
       deliverySummary = places.summary;
       deliveryManual = false;
@@ -2051,6 +2135,21 @@ export async function reviewLinkFor(bookingId: string) {
   return { path: "/review?ref=" + encodeURIComponent(row.reference) + "&t=" + encodeURIComponent(row.token), status: row.status };
 }
 
+// The gate log (Ken / front desk): the private review link for a hire in the gate list (collected by today, held or
+// paid), so it can be sent to the customer. No prices or contact details are returned.
+export async function gateReviewLink(bookingId: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That hire was not found.", 404);
+  const found = await db.query(
+    `SELECT 1 FROM bookings WHERE id = $1 AND status IN ('pending', 'confirmed') AND pickup_on <= $2::date`,
+    [bookingId, todayNairobi()],
+  );
+  if (!found.rowCount) throw staffError("A review link can only be sent once the hire has started.", 404);
+  return reviewLinkFor(bookingId);
+}
+
 // Public: approved reviews for the hire page (display name only, no booking details).
 export async function publishedReviews() {
   await ensureReady();
@@ -2473,6 +2572,91 @@ export async function saveGateLog(raw: { bookingId?: unknown; stage?: unknown; k
     },
     by,
   );
+}
+
+// ---------- Private feedback (/feedback) ----------
+
+export type CustomerFeedback = {
+  id: string;
+  name: string;
+  contact: string;
+  reference: string;
+  rating: number | null;
+  message: string;
+  createdAt: string;
+  handledAt: string;
+  handledBy: string;
+  handledNote: string;
+};
+
+// A customer sends private feedback. senderKey is a hash of their connection, used only to stop floods
+// (at most 5 messages an hour from one connection); nothing else about them is kept.
+export async function saveCustomerFeedback(
+  raw: { name?: unknown; contact?: unknown; reference?: unknown; rating?: unknown; message?: unknown },
+  senderKey: string,
+) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const text = (value: unknown, max: number) => String(value ?? "").replace(/\r/g, "").trim().slice(0, max);
+  const message = text(raw.message, 3000);
+  if (message.length < 3) throw staffError("Please tell us what happened.", 400);
+  const ratingNumber = Number(raw.rating);
+  const rating = Number.isInteger(ratingNumber) && ratingNumber >= 1 && ratingNumber <= 5 ? ratingNumber : null;
+  const reference = text(raw.reference, 20).toUpperCase().replace(/[^A-Z0-9-]/g, "");
+  const recent = await db.query<{ n: number }>(
+    `SELECT COUNT(*)::int AS n FROM customer_feedback WHERE sender_hash = $1 AND created_at > now() - interval '1 hour'`,
+    [senderKey],
+  );
+  if (recent.rows[0].n >= 5) throw staffError("Thank you, we've received your messages. Please call us if it's urgent.", 429);
+  await db.query(
+    `INSERT INTO customer_feedback (id, name, contact, reference, rating, message, sender_hash) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [crypto.randomUUID(), text(raw.name, 120).replace(/\s+/g, " "), text(raw.contact, 160).replace(/\s+/g, " "), reference, rating, message, senderKey],
+  );
+  return { ok: true };
+}
+
+export async function listCustomerFeedback(): Promise<CustomerFeedback[]> {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const result = await db.query<{
+    id: string; name: string; contact: string; reference: string; rating: number | null; message: string;
+    created_at: Date; handled_at: Date | null; handled_by: string; handled_note: string;
+  }>(
+    `SELECT id::text, name, contact, reference, rating, message, created_at, handled_at, handled_by, handled_note
+     FROM customer_feedback ORDER BY (handled_at IS NULL) DESC, created_at DESC LIMIT 300`,
+  );
+  return result.rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    contact: row.contact,
+    reference: row.reference,
+    rating: row.rating === null ? null : Number(row.rating),
+    message: row.message,
+    createdAt: new Date(row.created_at).toISOString(),
+    handledAt: row.handled_at ? new Date(row.handled_at).toISOString() : "",
+    handledBy: row.handled_by,
+    handledNote: row.handled_note,
+  }));
+}
+
+// Staff mark feedback as dealt with (with an optional note of what was done), or open it again.
+export async function markCustomerFeedback(id: string, handled: boolean, note: unknown, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(id)) throw staffError("That message was not found.", 404);
+  const result = await db.query(
+    `UPDATE customer_feedback
+     SET handled_at = CASE WHEN $2 THEN now() ELSE NULL END,
+         handled_by = CASE WHEN $2 THEN $3 ELSE '' END,
+         handled_note = CASE WHEN $2 THEN $4 ELSE '' END
+     WHERE id = $1`,
+    [id, handled, by.slice(0, 60), String(note ?? "").replace(/\s+/g, " ").trim().slice(0, 500)],
+  );
+  if (result.rowCount !== 1) throw staffError("That message was not found.", 404);
+  return { ok: true };
 }
 
 // Staff only: the licence photos, drivers and signature saved with a booking.

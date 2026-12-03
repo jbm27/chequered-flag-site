@@ -27,4 +27,6 @@ export const COMPANY = {
 // The Chequered Flag's Google review link (Google Business Profile → "Ask for reviews" → copy link).
 // When set, everyone who leaves a review on the website is offered "Also post it on Google". Empty = hidden.
 // Google does not allow businesses to post reviews for customers, or to send only happy customers to Google.
-export const GOOGLE_REVIEW_URL = "";
+// For now (Homer, 3 Dec 2026): a Google share link that opens our Google listing, where customers can press
+// "Write a review". Replace it with the "Ask for reviews" link from Google Business Profile when there is one.
+export const GOOGLE_REVIEW_URL = "https://share.google/yhyTwQofywc1mVGRp";

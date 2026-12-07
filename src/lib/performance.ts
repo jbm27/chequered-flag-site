@@ -7,7 +7,16 @@ export const UTILISATION_TARGET = 0.7;
 export const DAILY_REVENUE_TARGET = { saloon: 2500, suv: 8500 }; // per vehicle per hire day, net of VAT (as in the spreadsheet)
 
 export type PerfVehicle = { id: string; plate: string; model: string; category: string; km: number | null };
-export type YearData = { year: number; today: string; vehicles: PerfVehicle[]; days: Record<string, (number | null)[]> };
+// bookedAhead (Homer, 7 Dec 2026): every hire day after today that is held or paid, net of VAT. Not earned yet, so it
+// is never in the income or utilisation. The same whichever year is loaded.
+export type BookedAhead = { income: number; days: number; last: string | null };
+export type YearData = {
+  year: number;
+  today: string;
+  vehicles: PerfVehicle[];
+  days: Record<string, (number | null)[]>;
+  bookedAhead?: BookedAhead;
+};
 
 export const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 export const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];

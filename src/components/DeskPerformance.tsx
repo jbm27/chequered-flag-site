@@ -324,6 +324,8 @@ export default function DeskPerformance({ today }: { today: string }) {
   const shown = shownYears[year] && shownYears[year].year === year ? shownYears[year] : null;
   const months = useMemo(() => (shown ? MONTHS.map((_, m) => monthStats(shown, m)) : []), [shown]);
   const stats = tooLong ? null : periodStats(shownYears, from, to);
+  // Booked ahead: all held or paid hires after today (paid or not yet). Real bookings only, so 0 with sample figures.
+  const bookedAhead = (!sample && Object.values(years).find((y) => y.bookedAhead)?.bookedAhead) || { income: 0, days: 0, last: null };
 
   function chooseMonth(y: number, m: number) {
     const next = monthPeriod(y, m, today);
@@ -578,6 +580,19 @@ export default function DeskPerformance({ today }: { today: string }) {
           value={ksh(Math.round(stats.income))}
           note={Number.isFinite(vsTarget) ? pct(vsTarget) + " of target revenue" : "No target yet"}
           good={Number.isFinite(vsTarget) ? vsTarget >= 1 : null}
+        />
+        <Tile
+          label="Booked ahead, net of VAT"
+          value={ksh(bookedAhead.income)}
+          note={
+            bookedAhead.days
+              ? bookedAhead.days.toLocaleString("en-US") +
+                (bookedAhead.days === 1 ? " hire day" : " hire days") +
+                " after today" +
+                (bookedAhead.last ? ", to " + formatDayShort(bookedAhead.last) : "") +
+                ". Not in the income yet"
+              : "No hires booked after today"
+          }
         />
         <Tile label="Hire days" value={stats.hireDays.toLocaleString("en-US")} note={"Across " + fleet + " vehicles"} />
         <Tile

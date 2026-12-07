@@ -2273,6 +2273,8 @@ export type PerformanceYear = {
   vehicles: { id: string; plate: string; model: string; category: string; km: number | null }[];
   // days[vehicleId][dayOfYear-1] = income net of VAT that day, or null when the vehicle was not out
   days: Record<string, (number | null)[]>;
+  // Hire days after today that are held or paid (paid or not yet), with their income net of VAT
+  bookedAhead: { income: number; days: number; last: string | null };
 };
 
 export async function performanceYear(year: number): Promise<PerformanceYear> {
@@ -2307,9 +2309,30 @@ export async function performanceYear(year: number): Promise<PerformanceYear> {
       list[index] = Math.round(((list[index] || 0) + perDay) * 100) / 100;
     }
   }
+  // Booked ahead: every held or paid hire day after today, whatever the year, counted the same way as the income.
+  const future = await db.query<{ vehicle_id: string; pickup_on: string; return_on: string; days: number; hire_total: number; insurance_total: number; discount: number }>(
+    `SELECT vehicle_id, pickup_on::text, return_on::text, days, hire_total, insurance_total, discount
+     FROM bookings
+     WHERE status IN ('pending', 'confirmed') AND vehicle_id IS NOT NULL AND return_on > $1::date`,
+    [today],
+  );
+  const bookedAhead = { income: 0, days: 0, last: null as string | null };
+  for (const row of future.rows) {
+    if (!days[row.vehicle_id]) continue;
+    const perDay = Math.max(0, Number(row.hire_total) + Number(row.insurance_total) - Number(row.discount || 0)) / Math.max(1, Number(row.days)) / 1.16;
+    const end = exclusiveEnd(row.pickup_on, row.return_on);
+    for (let d = row.pickup_on; d < end; d = addDays(d, 1)) {
+      if (d <= today) continue;
+      bookedAhead.income += perDay;
+      bookedAhead.days += 1;
+      if (!bookedAhead.last || d > bookedAhead.last) bookedAhead.last = d;
+    }
+  }
+  bookedAhead.income = Math.round(bookedAhead.income);
   return {
     year,
     today,
+    bookedAhead,
     vehicles: FLEET.map((vehicle) => ({
       id: vehicle.id,
       plate: vehicle.plate,

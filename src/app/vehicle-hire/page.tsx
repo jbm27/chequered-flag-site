@@ -52,7 +52,7 @@ const KNOW = [
   },
   {
     title: "Hire days and late returns",
-    body: "⟦Hire is charged per calendar day: every day from the day you collect to the day you return counts, whatever the times. For example, collecting on the 15th at 16:00 and returning on the 17th at 09:00 is 3 days. If you return later than your agreed return date, each extra day is charged.⟧⟪A hire day is 24 hours from your collection time. If you return after your agreed time, an extra 24 hours will be charged for each 24 hours, or part of 24 hours, you are late.⟫ Open Monday to Friday 08:00–17:00 and Saturday 08:00–13:00; pick-ups and returns outside these hours are by arrangement.",
+    body: "⟦A hire day is 24 hours from your collection time, and part of 24 hours counts as a day. For example, collecting on the 15th at 16:00 and returning on the 17th at 09:00 is 41 hours, so 2 days. If you return after your agreed time, an extra 24 hours will be charged for each 24 hours, or part of 24 hours, you are late.⟧⟪Hire is charged per calendar day: every day from the day you collect to the day you return counts, whatever the times. For example, collecting on the 15th at 16:00 and returning on the 17th at 09:00 is 3 days. If you return later than your agreed return date, each extra day is charged.⟫ Open Monday to Friday 08:00–17:00 and Saturday 08:00–13:00; pick-ups and returns outside these hours are by arrangement.",
   },
   {
     title: "Cancellations",
@@ -111,7 +111,7 @@ const FAQ = [
   },
   {
     q: "What if I return the vehicle late?",
-    a: "⟦Hire is charged per calendar day: every day from the day you collect to the day you return counts, whatever the times, so collecting on the 15th at 16:00 and returning on the 17th at 09:00 is 3 days. If you return after your agreed return date, each extra day is charged.⟧⟪A hire day is 24 hours from your collection time. If you return after your agreed time, an extra 24 hours will be charged for each 24 hours, or part of 24 hours, you are late.⟫ Call or WhatsApp us as soon as you know you'll be late: a late return doesn't automatically extend your insurance or permission to drive.",
+    a: "⟦A hire day is 24 hours from your collection time, and part of 24 hours counts as a day, so collecting on the 15th at 16:00 and returning on the 17th at 09:00 is 41 hours, which is 2 days. If you return after your agreed time, an extra 24 hours will be charged for each 24 hours, or part of 24 hours, you are late.⟧⟪Hire is charged per calendar day: every day from the day you collect to the day you return counts, whatever the times, so collecting on the 15th at 16:00 and returning on the 17th at 09:00 is 3 days. If you return after your agreed return date, each extra day is charged.⟫ Call or WhatsApp us as soon as you know you'll be late: a late return doesn't automatically extend your insurance or permission to drive.",
   },
   {
     q: "Can someone else drive?",

@@ -109,7 +109,7 @@ export default function DeskAddBooking({
 
   const model = models.find((item) => item.id === modelId) || models[0];
   const dateError = dateProblem(pickup, returnOn);
-  const days = dateError ? 0 : hireDays(pickup, returnOn);
+  const days = dateError ? 0 : hireDays(pickup, returnOn, pickTime, retTime);
   const hours = outOfHours(pickup, returnOn, pickTime, retTime);
   // Delivery and collection, priced as on the website from the map pins and the vehicle class (or typed).
   const usesAddress = pickupMode === "address" || returnMode === "address";

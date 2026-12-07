@@ -543,7 +543,14 @@ function discountFromCode(code: DiscountCode | null, hireTotal: number): { amoun
 }
 
 // Checkout: what a code would take off this hire, before the customer books. The booking checks it again.
-export async function previewDiscountCode(raw: { code?: unknown; modelId?: unknown; pickup?: unknown; returnOn?: unknown }) {
+export async function previewDiscountCode(raw: {
+  code?: unknown;
+  modelId?: unknown;
+  pickup?: unknown;
+  returnOn?: unknown;
+  pickTime?: unknown;
+  retTime?: unknown;
+}) {
   await ensureReady();
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
@@ -555,7 +562,7 @@ export async function previewDiscountCode(raw: { code?: unknown; modelId?: unkno
   if (!model || dayNumber(pickup) === null || dayNumber(returnOn) === null || returnOn < pickup) {
     throw staffError("Choose your vehicle and dates first.", 400);
   }
-  const hireTotal = hireDays(pickup, returnOn) * model.rate;
+  const hireTotal = hireDays(pickup, returnOn, String(raw.pickTime ?? ""), String(raw.retTime ?? "")) * model.rate;
   const found = await db.query(`SELECT * FROM discount_codes WHERE code = $1`, [code]);
   const result = discountFromCode(found.rows[0] ? discountCodeRow(found.rows[0]) : null, hireTotal);
   if ("error" in result) throw staffError(result.error, 404);
@@ -1246,7 +1253,7 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
 
   if (dayNumber(pickup) === null || dayNumber(returnOn) === null) throw staffError("Choose valid dates.", 400);
   if (returnOn < pickup) throw staffError("The return date must be on or after the pick-up date.", 400);
-  if (hireDays(pickup, returnOn) > 90) throw staffError("Hires longer than 90 days are arranged directly.", 400);
+  if (hireDays(pickup, returnOn, pickTime, retTime) > 90) throw staffError("Hires longer than 90 days are arranged directly.", 400);
   if (!(HOURS as readonly string[]).includes(pickTime) || !(HOURS as readonly string[]).includes(retTime)) {
     throw staffError("Choose a pick-up time and a return time.", 400);
   }
@@ -1280,9 +1287,12 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
       hire_total: number;
       insurance_total: number;
       price_set_by: string;
+      pickup_time: string;
+      return_time: string;
     }>(
       `SELECT status, vehicle_id, model_name, pickup_on::text, delivery_mode, delivery_fee, delivery_manual, delivery_summary,
-              delivery_detail, staff_note, discount, overlap_approved, return_on::text, days, hire_total, insurance_total, price_set_by
+              delivery_detail, staff_note, discount, overlap_approved, return_on::text, days, hire_total, insurance_total, price_set_by,
+              pickup_time, return_time
        FROM bookings WHERE id = $1 FOR UPDATE`,
       [id],
     );
@@ -1398,10 +1408,15 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
       if (!vehicleId) throw staffError("No " + model.name + " is free for those dates.", 409);
     }
 
-    // A booking whose dates and model don't change keeps its stored days and price (so bookings made before hire
-    // days became calendar days don't change price when staff edit something else). Otherwise: the standard price.
-    const unchanged = pickup === row.pickup_on && returnOn === row.return_on && model.name === row.model_name;
-    const days = unchanged ? Number(row.days) : hireDays(pickup, returnOn);
+    // A booking whose dates, times and model don't change keeps its stored days and price (so bookings made under
+    // an earlier way of counting days don't change price when staff edit something else). Otherwise: the standard price.
+    const unchanged =
+      pickup === row.pickup_on &&
+      returnOn === row.return_on &&
+      pickTime === String(row.pickup_time).slice(0, 5) &&
+      retTime === String(row.return_time).slice(0, 5) &&
+      model.name === row.model_name;
+    const days = unchanged ? Number(row.days) : hireDays(pickup, returnOn, pickTime, retTime);
     // The price: the standard price for the dates and model, unless staff typed their own (not on a quote).
     const standardHire = unchanged && !row.price_set_by ? Number(row.hire_total) : days * model.rate;
     const standardCover =

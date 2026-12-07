@@ -64,6 +64,7 @@ export async function POST(request: Request) {
         amountPaid: body.amountPaid,
         vehicleId: vehicleId || undefined,
         overlap,
+        customRate: body.customRate !== undefined && String(body.customRate).trim() !== "" ? { rate: body.customRate, by: staff.username } : undefined,
         deskPlaces:
           body.place && typeof body.place === "object"
             ? { place: body.place as Record<string, unknown>, fee: body.deliveryFee, by: staff.username }

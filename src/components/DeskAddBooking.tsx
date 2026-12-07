@@ -99,6 +99,8 @@ export default function DeskAddBooking({
   const [paidSoFar, setPaidSoFar] = useState("");
   const [mpesaCode, setMpesaCode] = useState("");
   const [staffNote, setStaffNote] = useState("");
+  // Custom daily rate (Homer, 7 Dec 2026): e.g. insurance companies' backup cars at their agreed lower rate.
+  const [customRate, setCustomRate] = useState("");
   const [terms, setTerms] = useState(false);
   // Optional number plate; a booked plate needs the overlap approved with a reason.
   const [plate, setPlate] = useState("");
@@ -130,7 +132,11 @@ export default function DeskAddBooking({
     ).length;
   }, [model, holds, pickup, returnOn, dateError]);
 
-  const hireTotal = model ? days * model.rate : 0;
+  const rateText = customRate.replace(/[,\s]/g, "");
+  const rateTyped = rateText !== "";
+  const rateValid = /^\d+$/.test(rateText) && Number(rateText) > 0;
+  const dayRate = model ? (rateTyped && rateValid ? Number(rateText) : model.rate) : 0;
+  const hireTotal = days * dayRate;
   const coverTotal = model && insure ? days * model.addon : 0;
   const total = hireTotal + coverTotal + fee;
   const paidText = paidSoFar.replace(/,/g, "").trim();
@@ -141,6 +147,7 @@ export default function DeskAddBooking({
     setError("");
     if (!model) return setError("Choose a vehicle model.");
     if (dateError) return setError(dateError);
+    if (rateTyped && !rateValid) return setError("Enter the custom daily rate as a whole number of shillings, or leave it blank.");
     const plateClashes = plate ? clashesFor(plate, pickup, returnOn, holds) : [];
     if (freeCount === 0 && !plate) {
       return setError("No " + model.name + " is free for those dates. Choose other dates or another model, or choose a number plate and approve the overlap.");
@@ -180,6 +187,7 @@ export default function DeskAddBooking({
             returnPin: returnMode === "address" ? returnPin : null,
           },
           deliveryFee: usesAddress ? feeText : "",
+          customRate: rateText,
           insure,
           name,
           email,
@@ -296,6 +304,24 @@ export default function DeskAddBooking({
             onNote={setOverlapNote}
           />
         )}
+        <div>
+          <label htmlFor="nbRate" className={label}>
+            Custom price per day (optional)
+          </label>
+          <input
+            id="nbRate"
+            inputMode="numeric"
+            value={customRate}
+            onChange={(e) => setCustomRate(e.target.value)}
+            placeholder={model ? "Usual " + ksh(model.rate) : ""}
+            className={input}
+          />
+          <p className="mt-1 text-xs text-[#595959]">
+            {rateTyped && rateValid && model
+              ? plural(days, "day") + " × " + ksh(dayRate) + " = " + ksh(hireTotal) + " (usual " + ksh(model.rate) + "/day)"
+              : "E.g. an insurance company's backup car. Leave blank for the usual rate."}
+          </p>
+        </div>
       </div>
 
       {/* Pick-up and drop-off: the branch, or an address found on the map (priced as on the website) */}
@@ -468,6 +494,7 @@ export default function DeskAddBooking({
           ) : (
             <>
               <strong>{model?.name}</strong> · {plural(days, "day")} · hire {ksh(hireTotal)}
+              {rateTyped && rateValid ? " (custom " + ksh(dayRate) + "/day)" : ""}
               {coverTotal ? " + cover " + ksh(coverTotal) : ""}
               {usesAddress ? " + delivery " + ksh(fee) : ""} = <strong>{ksh(total)}</strong>
               {paidAmount > 0 && (

@@ -671,6 +671,9 @@ export async function createBooking(
     // Desk only (Add booking): pick-up and drop-off at the branch or an address, priced as on the website from the
     // map pins unless a charge is typed. The booking is created with these places and holds a vehicle straight away.
     deskPlaces?: { place: DeskPlaceInput; fee?: unknown; by: string };
+    // Desk only (Add booking): a custom price per day instead of the usual rate, e.g. an insurance company's backup
+    // car. The hire charge is days × this rate, and the booking shows who set the price (as an Edit price change does).
+    customRate?: { rate: unknown; by: string };
   },
 ): Promise<PublicBookingResult> {
   await ensureReady();
@@ -685,6 +688,17 @@ export async function createBooking(
     throw error;
   }
   const booking = assessed.booking;
+  let priceSetBy = "";
+  let dailyRate = booking.model.rate;
+  if (opts?.customRate) {
+    const rate = wholeShillings(opts.customRate.rate);
+    if (rate === null || rate <= 0) throw staffError("Enter the custom price per day as a whole number of shillings.", 400);
+    const hireTotal = booking.days * rate;
+    booking.total += hireTotal - booking.hireTotal;
+    booking.hireTotal = hireTotal;
+    dailyRate = rate;
+    priceSetBy = opts.customRate.by;
+  }
   // Desk places: the delivery wording, details and charge, added to the price before it is saved.
   let desk: { mode: string; summary: string; detail: string; fee: number | null } | null = null;
   if (opts?.deskPlaces && model && !booking.manual) {
@@ -790,13 +804,13 @@ export async function createBooking(
              pickup_on, return_on, pickup_time, return_time, pickup_location,
              delivery_mode, delivery_summary, delivery_detail, delivery_manual,
              days, daily_rate, hire_total, insurance_total, delivery_fee, total_due,
-             ooh, ooh_note, mpesa_code, status, staff_note, confirmed_at, amount_paid, source, held_at
+             ooh, ooh_note, mpesa_code, status, staff_note, confirmed_at, amount_paid, source, held_at, price_set_by
            ) VALUES (
              $1, $2, $3, $4, $5, $6, $7,
              $8, $9, $10, $11, $12,
              $13, $14, $15, $16,
              $17, $18, $19, $20, $21, $22,
-             $23, $24, $25, $26, $27, $28, $29, $30, $31
+             $23, $24, $25, $26, $27, $28, $29, $30, $31, $32
            )`,
           [
             id,
@@ -816,7 +830,7 @@ export async function createBooking(
             desk ? desk.detail : deliveryDetail(booking),
             booking.manual,
             booking.days,
-            booking.model.rate,
+            dailyRate,
             booking.hireTotal,
             booking.insuranceTotal,
             booking.manual ? null : desk ? desk.fee : booking.delivery.fee,
@@ -830,6 +844,7 @@ export async function createBooking(
             amountPaid,
             opts?.emailOptional ? "desk" : "website",
             booking.manual ? null : new Date().toISOString(),
+            priceSetBy,
           ],
         );
         inserted = true;

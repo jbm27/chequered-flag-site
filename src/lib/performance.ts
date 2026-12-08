@@ -18,6 +18,9 @@ export type YearData = {
   bookedAhead?: BookedAhead;
 };
 
+// Workshop days per number plate (ISO dates), from the workshop system. "unavailable" when some cars could not be read.
+export type WorkshopDays = { state: "ok" | "unavailable"; byPlate: Record<string, string[] | null> };
+
 export const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 export const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 

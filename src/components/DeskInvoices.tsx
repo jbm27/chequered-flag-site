@@ -13,7 +13,8 @@ const btn = "inline-flex min-h-[34px] cursor-pointer items-center whitespace-now
 export function InvoiceButton({ booking, onIssued }: { booking: StaffBooking; onIssued: (message: string) => void | Promise<void> }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  if (booking.status !== "pending" && booking.status !== "confirmed") return null;
+  // A new invoice for a held or paid hire; one already made can always be downloaded again.
+  if (!booking.invoiceNumber && booking.status !== "pending" && booking.status !== "confirmed") return null;
   return (
     <span className="inline-grid justify-items-end gap-1">
       <button
@@ -42,10 +43,100 @@ export function InvoiceButton({ booking, onIssued }: { booking: StaffBooking; on
         }}
         className={btn}
       >
-        {busy ? "Making…" : booking.invoiceNumber ? "Invoice #" + booking.invoiceNumber + " ↓" : "Download invoice"}
+        {busy
+          ? "Making…"
+          : booking.invoiceNumber
+            ? "Invoice #" + booking.invoiceNumber + ((booking.invoiceVersion || 1) > 1 ? " v" + booking.invoiceVersion : "") + " ↓"
+            : "Download invoice"}
       </button>
+      <InvoiceVersions booking={booking} />
       {error && <span className="max-w-[260px] text-right text-xs font-bold text-[#a50e0e]">{error}</span>}
     </span>
+  );
+}
+
+const shortDate = (iso: string) =>
+  iso ? new Date(iso.length === 10 ? iso + "T00:00:00Z" : iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: iso.length === 10 ? "UTC" : "Africa/Nairobi" }) : "";
+
+// "Version 2 · revised 8 Dec 2026" under the invoice button, with what changed in each version.
+export function InvoiceVersions({ booking }: { booking: StaffBooking }) {
+  const revisions = booking.invoiceRevisions || [];
+  if (!booking.invoiceNumber || (booking.invoiceVersion || 1) < 2) return null;
+  return (
+    <details className="max-w-[320px] text-right text-xs text-[#595959]">
+      <summary className="cursor-pointer font-bold text-[#7a3e00]">
+        Version {booking.invoiceVersion} · revised {shortDate(booking.invoiceRevisedOn || "")}
+      </summary>
+      <ol className="mt-1 grid gap-1 text-left">
+        <li>Version 1: first made {shortDate(booking.invoiceDate || "")}</li>
+        {revisions.map((r) => (
+          <li key={r.version}>
+            <strong>Version {r.version}</strong> ({shortDate(r.at)}{r.by ? ", " + r.by : ""}): {r.changes}
+          </li>
+        ))}
+      </ol>
+    </details>
+  );
+}
+
+// Vehicle records → Invoices: every invoice made for this car, newest first, to download again.
+export function VehicleInvoices({ vehicleId, refresh }: { vehicleId: string; refresh?: string }) {
+  const [open, setOpen] = useState(false);
+  const [list, setList] = useState<StaffBooking[] | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!open) return;
+    let live = true;
+    setError("");
+    fetch("/api/hire/staff/invoices?vehicle=" + encodeURIComponent(vehicleId), { cache: "no-store" })
+      .then(async (response) => {
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || "The invoices could not be loaded.");
+        if (live) setList(body.invoices as StaffBooking[]);
+      })
+      .catch((err) => live && setError(err instanceof Error ? err.message : "The invoices could not be loaded."));
+    return () => {
+      live = false;
+    };
+  }, [open, vehicleId, refresh]);
+  return (
+    <div className="mt-3 rounded-xl border border-[#e3e3df] bg-white" data-vehicle-invoices={vehicleId}>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full min-h-[40px] items-center justify-between gap-2 px-3 text-left text-sm font-bold"
+      >
+        <span>📁 Invoices{list ? " (" + list.length + ")" : ""}</span>
+        <span className="text-[13px] text-[#595959]">{open ? "Hide ▲" : "Show ▼"}</span>
+      </button>
+      {open && (
+        <div className="border-t border-[#ecece8] px-3 py-2">
+          {error && <p className="text-xs font-bold text-[#a50e0e]">{error}</p>}
+          {!list && !error && <p className="text-sm text-[#595959]">Loading…</p>}
+          {list && !list.length && (
+            <p className="text-sm text-[#595959]">No invoices yet. An invoice is made from the hire in the Customer log (Download invoice).</p>
+          )}
+          {list && list.length > 0 && (
+            <ul className="divide-y divide-[#ecece8]">
+              {list.map((b) => (
+                <li key={b.id} className="flex flex-wrap items-start justify-between gap-2 py-2 text-sm">
+                  <span>
+                    <strong>#{b.invoiceNumber}</strong> · {shortDate(b.invoiceDate || "")} · {b.insurer?.company ? b.insurer.company + " (driver " + b.customerName + ")" : b.customerName}
+                    <br />
+                    <span className="text-xs text-[#595959]">
+                      {b.reference} · {shortDate(b.pickup)} to {shortDate(b.returnOn)} · {ksh(b.total)}
+                      {b.status !== "pending" && b.status !== "confirmed" ? " · booking " + b.status : ""}
+                    </span>
+                  </span>
+                  <InvoiceButton booking={b} onIssued={() => undefined} />
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 

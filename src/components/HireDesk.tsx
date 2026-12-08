@@ -23,6 +23,7 @@ import DeskPerformance from "./DeskPerformance";
 import { canManageDiscountCodes, canManageFleet, canSetInvoiceNumbers, canSeePerformance, canUseCalendarLink } from "../lib/access";
 import DeskDocuments from "./DeskDocuments";
 import WorkshopHistory from "./WorkshopHistory";
+import { VehicleInvoices } from "./DeskInvoices";
 import GateLog from "./GateLog";
 import DeskQuoteDelivery from "./DeskQuoteDelivery";
 
@@ -2524,6 +2525,13 @@ export default function HireDesk() {
                             )}
                           </Row>
                           <WorkshopHistory vehicleId={vehicle.id} className="mt-3" />
+                          <VehicleInvoices
+                            vehicleId={vehicle.id}
+                            refresh={bookings
+                              .filter((b) => b.vehicleId === vehicle.id && b.invoiceNumber)
+                              .map((b) => b.invoiceNumber + "v" + (b.invoiceVersion || 1))
+                              .join(",")}
+                          />
                           <div className="mt-1.5">
                             <button type="button" onClick={() => setVehEditing(vehicle.id)} className={back ? btnDark : btnLight}>
                               {back ? "Update record" : "Edit record"}

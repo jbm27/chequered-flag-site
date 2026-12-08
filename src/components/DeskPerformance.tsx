@@ -12,6 +12,7 @@ import {
   monthStats,
   periodStats,
   sampleYear,
+  type WorkshopDays,
   type YearData,
 } from "../lib/performance";
 import { buildReport, downloadBytes, reportDocx, reportFileName, reportPdf, reportXlsx } from "../lib/performanceReport";
@@ -519,7 +520,15 @@ export default function DeskPerformance({ today }: { today: string }) {
                 if (!shown) return;
                 setExporting(true);
                 try {
-                  const report = buildReport(shown, exportMonths, sample);
+                  // Workshop (ws) days come from the workshop system. If it cannot be reached the report still downloads.
+                  let workshop: WorkshopDays | undefined;
+                  try {
+                    const res = await fetch("/api/hire/staff/performance/workshop?year=" + shown.year, { cache: "no-store" });
+                    if (res.ok) workshop = (await res.json()) as WorkshopDays;
+                  } catch {
+                    workshop = undefined;
+                  }
+                  const report = buildReport(shown, exportMonths, sample, workshop);
                   if (exportFormat === "pdf") {
                     downloadBytes(reportPdf(report, await loadPdfLogo()), reportFileName(report, "pdf"), "application/pdf");
                   } else if (exportFormat === "docx") {

@@ -1,6 +1,6 @@
 // Performance report downloads (owners only): PDF, Word (.docx) or Excel (.xlsx) for the chosen months.
-// Each month has a summary against target, revenue as the month goes on (running totals by day), and figures
-// by vehicle. With more than one month, an overview of the chosen months comes first. Built in the browser.
+// A summary of the chosen months comes first, then each month as in the accountant's workbook: usage calendar,
+// income by vehicle and day, and performance statistics. Built in the browser.
 
 import { assemblePdf, escape, widthOf, wrap, type BookingPdfData } from "./bookingPdf";
 import { COMPANY, CONTACT } from "./contact";
@@ -13,18 +13,22 @@ import {
   group,
   monthStats,
   type MonthStats,
+  type PerfVehicle,
+  type WorkshopDays,
   type YearData,
 } from "./performance";
 
-type Num = { n: number; f: "ksh" | "int" | "pct" };
+type Num = { n: number; f: "ksh" | "int" | "pct" | "dec" };
 type Cell = string | Num | null;
-type Table = { columns: string[]; rows: Cell[][]; total?: Cell[] };
+// compact: a wide day-by-day grid (small print, narrow day columns).
+type Table = { columns: string[]; rows: Cell[][]; totals?: Cell[][]; compact?: boolean };
 type Section = { heading: string; note?: string; table: Table };
-type Block = { name: string; heading: string; subtitle: string; sections: Section[] };
+type Block = { name: string; heading: string; subtitle: string; sections: Section[]; wide?: boolean };
 export type Report = { title: string; subtitle: string; sample: boolean; generated: string; blocks: Block[] };
 
 const ksh = (n: number): Num => ({ n: Math.round(n), f: "ksh" });
 const int = (n: number): Num => ({ n: Math.round(n), f: "int" });
+const dec = (n: number): Num => ({ n: Math.round(n * 10) / 10, f: "dec" });
 const pct = (n: number): Cell => (Number.isFinite(n) ? { n, f: "pct" } : "–");
 
 export function cellText(cell: Cell) {
@@ -32,6 +36,7 @@ export function cellText(cell: Cell) {
   if (typeof cell === "string") return cell;
   if (cell.f === "pct") return Math.round(cell.n * 100) + "%";
   if (cell.f === "ksh") return "KSh " + cell.n.toLocaleString("en-US");
+  if (cell.f === "dec") return cell.n.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
   return cell.n.toLocaleString("en-US");
 }
 
@@ -40,83 +45,134 @@ function monthTitle(s: MonthStats, year: number) {
   return s.reportDays < s.dim ? name + " (to " + s.reportDays + " " + MONTH_NAMES[s.month] + ")" : name;
 }
 
-function dailyTarget(s: MonthStats) {
-  return (DAILY_REVENUE_TARGET.saloon * s.counts.saloon + DAILY_REVENUE_TARGET.suv * s.counts.suv) * UTILISATION_TARGET;
+// Monthly report laid out like the accountant's "Car Hire Analysis" workbook (Homer, 8 Dec 2026): a usage calendar
+// (in / out / ws for every vehicle and day), the income each vehicle made each day net of VAT, then the
+// performance statistics against target. Hire days and income come straight from the bookings, so nothing is typed
+// in twice; "ws" days come from the workshop system's job cards.
+function vehicleLabel(v: PerfVehicle) {
+  return v.plate + " " + v.model;
 }
 
-function monthBlock(data: YearData, s: MonthStats): Block {
+function monthBlock(data: YearData, s: MonthStats, workshop?: WorkshopDays): Block {
   const fleet = s.counts.saloon + s.counts.suv;
-  const targetDays = fleet * UTILISATION_TARGET * s.reportDays;
-  const summary: Table = {
-    columns: ["Measure", "Actual", "Target", "% of target"],
-    rows: [
-      ["Income, net of VAT", ksh(s.income), ksh(s.targetIncome), pct(s.targetIncome ? s.income / s.targetIncome : NaN)],
-      ["Hire days", int(s.hireDays), int(targetDays), pct(targetDays ? s.hireDays / targetDays : NaN)],
-      ["Average income per hire day", s.hireDays ? ksh(s.income / s.hireDays) : "–", null, null],
-      ["Saloon utilisation (" + s.counts.saloon + " cars)", pct(s.util.saloon), pct(UTILISATION_TARGET), null],
-      ["SUV & 4x4 utilisation (" + s.counts.suv + " vehicles)", pct(s.util.suv), pct(UTILISATION_TARGET), null],
-      ["Overall utilisation (" + fleet + " vehicles)", pct(s.util.all), pct(UTILISATION_TARGET), null],
+  const startIdx = (Date.UTC(data.year, s.month, 1) - Date.UTC(data.year, 0, 1)) / 864e5;
+  const iso = (i: number) => new Date(Date.UTC(data.year, s.month, i + 1)).toISOString().slice(0, 10);
+  const ordered = [...s.perVehicle].sort((a, b) => (group(a.v.category) === group(b.v.category) ? 0 : group(a.v.category) === "saloon" ? -1 : 1));
+  const wsSet = (v: PerfVehicle) => new Set(workshop?.byPlate[v.plate] || []);
+  const dayCols = Array.from({ length: s.dim }, (_, i) => String(i + 1));
+  const targetToDate = UTILISATION_TARGET * s.reportDays;
+
+  // Usage calendar
+  const wsDays = { saloon: 0, suv: 0 };
+  const outDays = { saloon: 0, suv: 0 };
+  const perDayOut = Array.from({ length: s.dim }, () => 0);
+  const usageRows: Cell[][] = ordered.map(({ v }) => {
+    const list = data.days[v.id] || [];
+    const ws = wsSet(v);
+    let out = 0;
+    let shop = 0;
+    const cells: Cell[] = dayCols.map((_, i) => {
+      if (i >= s.reportDays) return null;
+      const value = list[startIdx + i];
+      if (value !== null && value !== undefined) {
+        out += 1;
+        perDayOut[i] += 1;
+        return "out";
+      }
+      if (ws.has(iso(i))) {
+        shop += 1;
+        return "ws";
+      }
+      return "in";
+    });
+    wsDays[group(v.category)] += shop;
+    outDays[group(v.category)] += out;
+    return [vehicleLabel(v), ...cells, int(shop), int(out), dec(targetToDate)];
+  });
+  const blanks = (n: number) => Array.from({ length: n }, () => null as Cell);
+  const usage: Table = {
+    columns: ["Vehicle", ...dayCols, "Days in w/s", "Days out", "Target to date"],
+    rows: usageRows,
+    totals: [
+      ["Total days out / day", ...perDayOut.map((n, i) => (i < s.reportDays ? int(n) : null)), int(wsDays.saloon + wsDays.suv), int(s.hireDays), dec(targetToDate * fleet)],
+      ["Saloon car totals", ...blanks(s.dim), int(wsDays.saloon), int(outDays.saloon), dec(targetToDate * s.counts.saloon)],
+      ["4x4 & SUV totals", ...blanks(s.dim), int(wsDays.suv), int(outDays.suv), dec(targetToDate * s.counts.suv)],
+    ],
+    compact: true,
+  };
+
+  // Income net of VAT, by vehicle and day
+  const income: Table = {
+    columns: ["Vehicle", ...dayCols, "Revenue per vehicle", "KM last recorded"],
+    rows: ordered.map(({ v, income: total }) => {
+      const list = data.days[v.id] || [];
+      const cells: Cell[] = dayCols.map((_, i) => {
+        const value = i < s.reportDays ? list[startIdx + i] : null;
+        return value === null || value === undefined ? null : int(value);
+      });
+      return [vehicleLabel(v), ...cells, int(total), v.km === null ? null : int(v.km)];
+    }),
+    totals: [["Total", ...s.perDay.map((d, i) => (i < s.reportDays ? int(d.income) : null)), int(s.income), null]],
+    compact: true,
+  };
+
+  // Performance statistics
+  const statRow = (label: string, k: "saloon" | "suv"): Cell[] => {
+    const count = s.counts[k];
+    const target = DAILY_REVENUE_TARGET[k] * count * UTILISATION_TARGET * s.reportDays;
+    const revenue = s.perVehicle.filter((row) => group(row.v.category) === k).reduce((sum, row) => sum + row.income, 0);
+    const days = outDays[k];
+    return [label, int(count), ksh(DAILY_REVENUE_TARGET[k]), ksh(target), ksh(revenue), pct(target ? revenue / target : NaN), int(days), pct(s.util[k]), days ? ksh(revenue / days) : "–", int(wsDays[k])];
+  };
+  const stats: Table = {
+    columns: ["Vehicles", "No", "Daily revenue target", "Revenue target to date", "Revenue to date", "% of target revenue", "No of hire days", "Utilisation %", "Ave daily revenue", "Days in w/s"],
+    rows: [statRow("Saloons", "saloon"), statRow("SUV & 4x4", "suv")],
+    totals: [
+      ["Total", int(fleet), null, ksh(s.targetIncome), ksh(s.income), pct(s.targetIncome ? s.income / s.targetIncome : NaN), int(s.hireDays), pct(s.util.all), s.hireDays ? ksh(s.income / s.hireDays) : "–", int(wsDays.saloon + wsDays.suv)],
     ],
   };
 
-  let running = 0;
-  const perDayTarget = dailyTarget(s);
-  const dayRows: Cell[][] = [];
-  for (let i = 0; i < s.reportDays; i += 1) {
-    const d = s.perDay[i];
-    running += d.income;
-    const target = perDayTarget * (i + 1);
-    const weekday = new Date(Date.UTC(data.year, s.month, d.day)).toLocaleDateString("en-GB", { weekday: "short", timeZone: "UTC" });
-    dayRows.push([weekday + " " + d.day + " " + MONTHS[s.month], int(d.cars), ksh(d.income), ksh(running), ksh(target), pct(target ? running / target : NaN)]);
-  }
-  const daily: Table = {
-    columns: ["Day", "Cars out", "Income that day", "Revenue to date", "Target to date", "% of target"],
-    rows: dayRows,
-    total: ["Total", int(s.hireDays), ksh(s.income), ksh(s.income), ksh(perDayTarget * s.reportDays), pct(s.targetIncome ? s.income / s.targetIncome : NaN)],
-  };
-
-  const vehicles = [...s.perVehicle].sort((a, b) => b.days - a.days || b.income - a.income);
-  const byVehicle: Table = {
-    columns: ["Vehicle", "Type", "Days out", "Utilisation", "Income", "Per hire day"],
-    rows: vehicles.map(({ v, days, income }) => [
-      v.plate + " " + v.model,
-      group(v.category) === "saloon" ? "Saloon" : "SUV & 4x4",
-      int(days),
-      pct(s.reportDays ? days / s.reportDays : NaN),
-      ksh(income),
-      days ? ksh(income / days) : "–",
-    ]),
-    total: ["Total", "", int(s.hireDays), pct(s.util.all), ksh(s.income), s.hireDays ? ksh(s.income / s.hireDays) : "–"],
-  };
-
+  const workshopNote =
+    !workshop
+      ? " Workshop days were not included in this download."
+      : workshop.state === "unavailable"
+        ? " The workshop system could not be reached for some vehicles, so their w/s days may be missing."
+        : "";
   return {
     name: MONTHS[s.month] + " " + data.year,
     heading: monthTitle(s, data.year),
     subtitle:
-      (s.reportDays < s.dim ? s.reportDays + " of " + s.dim + " days so far" : "Whole month, " + s.dim + " days") +
-      " · " + fleet + " vehicles · target " + Math.round(UTILISATION_TARGET * 100) + "% utilisation",
+      "Day of report: " + s.reportDays + " of " + s.dim + " · " + fleet + " vehicles · utilisation target " + Math.round(UTILISATION_TARGET * 100) + "%" +
+      " (" + (Math.round(fleet * UTILISATION_TARGET * 10) / 10) + " vehicles out a day)",
+    wide: true,
     sections: [
-      { heading: "Summary", table: summary },
       {
-        heading: "Revenue as the month goes on",
-        note:
-          "Income each day and the running total, against the target to date (" +
-          cellText(ksh(perDayTarget)) + " a day: KSh 2,500 per saloon and KSh 8,500 per SUV or 4x4, at 70%).",
-        table: daily,
+        heading: "Car hire usage calendar",
+        note: "out = on hire, in = at the yard, ws = in the workshop." + workshopNote,
+        table: usage,
       },
-      { heading: "By vehicle", table: byVehicle },
+      {
+        heading: "Income net of VAT (actual invoices)",
+        note: "Hire and collision damage waiver from each booking, net of 16% VAT, spread over its hire days. Delivery is not included.",
+        table: income,
+      },
+      {
+        heading: "Performance statistics",
+        note: "Targets: KSh 2,500 a day per saloon and KSh 8,500 a day per SUV or 4x4, at " + Math.round(UTILISATION_TARGET * 100) + "% utilisation.",
+        table: stats,
+      },
     ],
   };
 }
 
-export function buildReport(data: YearData, months: number[], sample: boolean): Report {
+export function buildReport(data: YearData, months: number[], sample: boolean, workshop?: WorkshopDays): Report {
   const stats = months
     .slice()
     .sort((a, b) => a - b)
     .map((m) => monthStats(data, m))
     .filter((s) => s.reportDays > 0);
-  const blocks = stats.map((s) => monthBlock(data, s));
-  if (stats.length > 1) {
+  const blocks = stats.map((s) => monthBlock(data, s, workshop));
+  if (stats.length) {
     const sum = (f: (s: MonthStats) => number) => stats.reduce((acc, s) => acc + f(s), 0);
     const income = sum((s) => s.income);
     const target = sum((s) => s.targetIncome);
@@ -126,33 +182,33 @@ export function buildReport(data: YearData, months: number[], sample: boolean): 
       sum((s) => s.perVehicle.filter((row) => group(row.v.category) === k).reduce((acc, row) => acc + row.days, 0));
     blocks.unshift({
       name: "Summary",
-      heading: "Chosen months",
+      heading: "Summary",
       subtitle: stats.map((s) => MONTHS[s.month]).join(", ") + " " + data.year,
       sections: [
         {
           heading: "Month by month",
           table: {
-            columns: ["Month", "Income, net of VAT", "Target", "% of target", "Hire days", "Per hire day", "Saloons", "SUV & 4x4"],
+            columns: ["Month", "Total car hire income", "Total days out", "Average income per hire day", "Saloons utilisation", "SUV utilisation", "Target income", "% of target"],
             rows: stats.map((s) => [
               monthTitle(s, data.year),
               ksh(s.income),
-              ksh(s.targetIncome),
-              pct(s.targetIncome ? s.income / s.targetIncome : NaN),
               int(s.hireDays),
               s.hireDays ? ksh(s.income / s.hireDays) : "–",
               pct(s.util.saloon),
               pct(s.util.suv),
+              ksh(s.targetIncome),
+              pct(s.targetIncome ? s.income / s.targetIncome : NaN),
             ]),
-            total: [
+            totals: stats.length > 1 ? [[
               "Total",
               ksh(income),
-              ksh(target),
-              pct(target ? income / target : NaN),
               int(days),
               days ? ksh(income / days) : "–",
               pct(capacity("saloon") ? daysBy("saloon") / capacity("saloon") : NaN),
               pct(capacity("suv") ? daysBy("suv") / capacity("suv") : NaN),
-            ],
+              ksh(target),
+              pct(target ? income / target : NaN),
+            ]] : undefined,
           },
         },
       ],
@@ -181,7 +237,7 @@ export function reportFileName(report: Report, ext: string) {
 }
 
 const NOTE =
-  "From held and paid bookings on the hire desk. Income is the hire and collision damage waiver charges net of 16% VAT, spread over the hire days; delivery charges are not included. Utilisation is days out divided by vehicles × days (workshop days are not recorded yet).";
+  "From held and paid bookings on the hire desk. Income is the hire and collision damage waiver charges net of 16% VAT, spread over the hire days; delivery charges are not included. Utilisation is days out divided by vehicles × days. Workshop (ws) days are read from the workshop system's job cards, date in to date out; a day on hire counts as out.";
 const SAMPLE = "SAMPLE FIGURES - NOT REAL. Made up to show the layout.";
 
 // ---------- Excel (.xlsx) ----------
@@ -201,15 +257,16 @@ function colName(index: number) {
   return name;
 }
 
-// Styles: 0 normal, 1 bold, 2 KSh, 3 %, 4 whole number, 5 header, 6 title, 7 bold KSh, 8 bold %, 9 bold number, 10 grey note
+// Styles: 0 normal, 1 bold, 2 KSh, 3 %, 4 whole number, 5 header, 6 title, 7 bold KSh, 8 bold %, 9 bold number,
+// 10 grey note, 11 header (wrapped, centred), 12 "out", 13 "ws", 14 "in", 15 one decimal, 16 bold one decimal
 const STYLES = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-<numFmts count="1"><numFmt numFmtId="164" formatCode="&quot;KSh &quot;#,##0"/></numFmts>
-<fonts count="4"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="15"/><name val="Calibri"/></font><font><i/><sz val="10"/><color rgb="FF595959"/><name val="Calibri"/></font></fonts>
-<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF2F2F0"/><bgColor indexed="64"/></patternFill></fill></fills>
+<numFmts count="2"><numFmt numFmtId="164" formatCode="&quot;KSh &quot;#,##0"/><numFmt numFmtId="165" formatCode="0.0"/></numFmts>
+<fonts count="5"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="15"/><name val="Calibri"/></font><font><i/><sz val="10"/><color rgb="FF595959"/><name val="Calibri"/></font><font><sz val="11"/><color rgb="FF8C8C8C"/><name val="Calibri"/></font></fonts>
+<fills count="5"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF2F2F0"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFD9EAD3"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFCE5CD"/><bgColor indexed="64"/></patternFill></fill></fills>
 <borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left/><right/><top/><bottom style="thin"><color rgb="FF999999"/></bottom><diagonal/></border></borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-<cellXfs count="11">
+<cellXfs count="17">
 <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
 <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
 <xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
@@ -221,47 +278,76 @@ const STYLES = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <xf numFmtId="9" fontId="1" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1"/>
 <xf numFmtId="3" fontId="1" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1"/>
 <xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="0" fillId="3" borderId="0" xfId="0" applyFill="1" applyAlignment="1"><alignment horizontal="center"/></xf>
+<xf numFmtId="0" fontId="1" fillId="4" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center"/></xf>
+<xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="center"/></xf>
+<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+<xf numFmtId="165" fontId="1" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1"/>
 </cellXfs>
 <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>`;
 
 function sheetXml(report: Report, block: Block) {
   const rows: string[] = [];
+  const merges: string[] = [];
   let r = 0;
-  const put = (cells: { v: Cell; s: number }[]) => {
+  // On a wide (day-by-day) sheet the columns are narrow, so ordinary tables spread each column over three cells.
+  const span = block.wide ? 3 : 1;
+  const put = (cells: { v: Cell; s: number }[], spread = 1, height?: number) => {
     r += 1;
     const xmlCells = cells
       .map((c, i) => {
-        const ref = colName(i) + r;
-        if (c.v === null || c.v === "") return "";
+        const col = i === 0 ? 0 : 1 + (i - 1) * spread;
+        const ref = colName(col) + r;
+        if (spread > 1 && i > 0) merges.push(`<mergeCell ref="${ref}:${colName(col + spread - 1)}${r}"/>`);
+        if (c.v === null || c.v === "") return c.s === 5 || c.s === 11 ? `<c r="${ref}" s="${c.s}"/>` : "";
         if (typeof c.v === "string") return `<c r="${ref}" t="inlineStr" s="${c.s}"><is><t xml:space="preserve">${xml(c.v)}</t></is></c>`;
         return `<c r="${ref}" s="${c.s}"><v>${c.v.f === "pct" ? c.v.n.toFixed(4) : c.v.n}</v></c>`;
       })
       .join("");
-    rows.push(`<row r="${r}">${xmlCells}</row>`);
+    rows.push(`<row r="${r}"${height ? ` ht="${height}" customHeight="1"` : ""}>${xmlCells}</row>`);
   };
-  const style = (cell: Cell, bold: boolean) =>
-    cell && typeof cell !== "string" ? (cell.f === "ksh" ? (bold ? 7 : 2) : cell.f === "pct" ? (bold ? 8 : 3) : bold ? 9 : 4) : bold ? 1 : 0;
+  const style = (cell: Cell, bold: boolean) => {
+    if (cell === "out") return 12;
+    if (cell === "ws") return 13;
+    if (cell === "in") return 14;
+    if (!cell || typeof cell === "string") return bold ? 1 : 0;
+    if (cell.f === "ksh") return bold ? 7 : 2;
+    if (cell.f === "pct") return bold ? 8 : 3;
+    if (cell.f === "dec") return bold ? 16 : 15;
+    return bold ? 9 : 4;
+  };
 
   put([{ v: report.title + " · " + block.heading, s: 6 }]);
   put([{ v: block.subtitle, s: 0 }]);
   if (report.sample) put([{ v: SAMPLE, s: 1 }]);
   put([]);
+  let dayCount = 0;
   for (const section of block.sections) {
+    const t = section.table;
+    const spread = t.compact ? 1 : span;
+    if (t.compact) dayCount = Math.max(dayCount, t.columns.filter((c) => /^\d+$/.test(c)).length);
     put([{ v: section.heading, s: 1 }]);
     if (section.note) put([{ v: section.note, s: 10 }]);
-    put(section.table.columns.map((label) => ({ v: label, s: 5 })));
-    for (const row of section.table.rows) put(row.map((cell) => ({ v: cell, s: style(cell, false) })));
-    if (section.table.total) put(section.table.total.map((cell) => ({ v: cell, s: style(cell, true) })));
+    put(t.columns.map((label, i) => ({ v: label, s: block.wide && i > 0 ? 11 : 5 })), spread, block.wide ? 30 : undefined);
+    for (const row of t.rows) put(row.map((cell) => ({ v: cell, s: style(cell, false) })), spread);
+    for (const row of t.totals || []) put(row.map((cell) => ({ v: cell, s: style(cell, true) })), spread);
     put([]);
   }
   put([{ v: NOTE, s: 10 }]);
   put([{ v: "The Chequered Flag Ltd · made " + report.generated + " · confidential", s: 10 }]);
-  const widths = [30, 18, 18, 18, 16, 16, 14, 14];
+  const widths = block.wide
+    ? [26, ...Array.from({ length: dayCount }, () => 8.5), 11, 11, 11]
+    : [30, 18, 18, 18, 16, 16, 14, 14];
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><cols>${widths
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>${
+    block.wide ? '<sheetViews><sheetView workbookViewId="0"><pane xSplit="1" topLeftCell="B1" activePane="topRight" state="frozen"/></sheetView></sheetViews>' : ""
+  }<cols>${widths
     .map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`)
-    .join("")}</cols><sheetData>${rows.join("")}</sheetData><pageMargins left="0.5" right="0.5" top="0.6" bottom="0.6" header="0.3" footer="0.3"/><pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/></worksheet>`;
+    .join("")}</cols><sheetData>${rows.join("")}</sheetData>${
+    merges.length ? `<mergeCells count="${merges.length}">${merges.join("")}</mergeCells>` : ""
+  }<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/><pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/></worksheet>`;
 }
 
 export function reportXlsx(report: Report): Uint8Array {
@@ -306,30 +392,53 @@ function run(text: string, opts: { bold?: boolean; size?: number; color?: string
   return `<w:r>${props ? "<w:rPr>" + props + "</w:rPr>" : ""}<w:t xml:space="preserve">${xml(text)}</w:t></w:r>`;
 }
 
-function para(content: string, opts: { after?: number; before?: number; align?: "right" | "left"; pageBreak?: boolean } = {}) {
+function para(content: string, opts: { after?: number; before?: number; align?: "right" | "left" | "center"; pageBreak?: boolean } = {}) {
   const ppr =
     `<w:pPr>${opts.pageBreak ? "<w:pageBreakBefore/>" : ""}<w:spacing w:before="${opts.before ?? 0}" w:after="${opts.after ?? 80}"/>` +
-    (opts.align === "right" ? '<w:jc w:val="right"/>' : "") + "</w:pPr>";
+    (opts.align === "right" ? '<w:jc w:val="right"/>' : opts.align === "center" ? '<w:jc w:val="center"/>' : "") + "</w:pPr>";
   return `<w:p>${ppr}${content}</w:p>`;
 }
 
 function docTable(table: Table) {
   const n = table.columns.length;
-  const first = n > 6 ? 3000 : 3600;
-  const rest = Math.floor((14570 - first) / (n - 1));
-  const widths = [first, ...Array.from({ length: n - 1 }, () => rest)];
-  const cell = (c: Cell, i: number, opts: { bold?: boolean; head?: boolean }) =>
-    `<w:tc><w:tcPr><w:tcW w:w="${widths[i]}" w:type="dxa"/>${opts.head ? '<w:shd w:val="clear" w:color="auto" w:fill="F2F2F0"/>' : ""}</w:tcPr>` +
-    para(run(cellText(c), { bold: opts.bold || opts.head, size: 18 }), { after: 0, align: i > 0 && (opts.head || (c !== null && typeof c !== "string")) ? "right" : "left" }) +
-    "</w:tc>";
+  const compact = Boolean(table.compact);
+  let widths: number[];
+  if (compact) {
+    // Day columns narrow, the totals at the end a little wider.
+    const first = 1500;
+    const isDay = table.columns.map((c, i) => i > 0 && /^\d+$/.test(c));
+    const units = isDay.reduce((sum, day, i) => sum + (i === 0 ? 0 : day ? 1 : 2.4), 0);
+    const unit = (14570 - first) / units;
+    widths = table.columns.map((_, i) => (i === 0 ? first : Math.floor(isDay[i] ? unit : unit * 2.4)));
+  } else {
+    const first = n > 6 ? 3000 : 3600;
+    const rest = Math.floor((14570 - first) / (n - 1));
+    widths = [first, ...Array.from({ length: n - 1 }, () => rest)];
+  }
+  const size = compact ? 10 : 18;
+  const fill = (c: Cell, head?: boolean) =>
+    head ? "F2F2F0" : c === "out" ? "D9EAD3" : c === "ws" ? "FCE5CD" : "";
+  const cell = (c: Cell, i: number, opts: { bold?: boolean; head?: boolean }) => {
+    const shade = fill(c, opts.head);
+    const centre = compact && i > 0;
+    return (
+      `<w:tc><w:tcPr><w:tcW w:w="${widths[i]}" w:type="dxa"/>${shade ? `<w:shd w:val="clear" w:color="auto" w:fill="${shade}"/>` : ""}</w:tcPr>` +
+      para(run(cellText(c), { bold: opts.bold || opts.head || c === "ws", size, color: c === "in" ? "8C8C8C" : undefined }), {
+        after: 0,
+        align: centre ? "center" : i > 0 && (opts.head || (c !== null && typeof c !== "string")) ? "right" : "left",
+      }) +
+      "</w:tc>"
+    );
+  };
   const row = (cells: Cell[], opts: { bold?: boolean; head?: boolean }) =>
     `<w:tr>${opts.head ? "<w:trPr><w:tblHeader/></w:trPr>" : ""}${cells.map((c, i) => cell(c, i, opts)).join("")}</w:tr>`;
+  const margin = compact ? 15 : 80;
   return (
-    `<w:tbl><w:tblPr><w:tblW w:w="14570" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4" w:color="BBBBBB"/><w:bottom w:val="single" w:sz="4" w:color="BBBBBB"/><w:insideH w:val="single" w:sz="2" w:color="DDDDDD"/></w:tblBorders><w:tblCellMar><w:left w:w="80" w:type="dxa"/><w:right w:w="80" w:type="dxa"/></w:tblCellMar></w:tblPr>` +
+    `<w:tbl><w:tblPr><w:tblW w:w="14570" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblBorders><w:top w:val="single" w:sz="4" w:color="BBBBBB"/><w:bottom w:val="single" w:sz="4" w:color="BBBBBB"/><w:insideH w:val="single" w:sz="2" w:color="DDDDDD"/>${compact ? '<w:insideV w:val="single" w:sz="2" w:color="EEEEEE"/>' : ""}</w:tblBorders><w:tblCellMar><w:left w:w="${margin}" w:type="dxa"/><w:right w:w="${margin}" w:type="dxa"/></w:tblCellMar></w:tblPr>` +
     `<w:tblGrid>${widths.map((w) => `<w:gridCol w:w="${w}"/>`).join("")}</w:tblGrid>` +
     row(table.columns, { head: true }) +
     table.rows.map((r) => row(r, {})).join("") +
-    (table.total ? row(table.total, { bold: true }) : "") +
+    (table.totals || []).map((r) => row(r, { bold: true })).join("") +
     "</w:tbl>"
   );
 }
@@ -370,9 +479,10 @@ export function reportDocx(report: Report): Uint8Array {
 // ---------- PDF ----------
 
 export function reportPdf(report: Report, logo?: BookingPdfData["logo"]): Uint8Array {
-  const PAGE_W = 595.28;
-  const PAGE_H = 841.89;
-  const M = 42;
+  // Landscape, so a whole month of days fits across the page.
+  const PAGE_W = 841.89;
+  const PAGE_H = 595.28;
+  const M = 36;
   const W = PAGE_W - M * 2;
   const pages: string[] = [];
   const images: NonNullable<BookingPdfData["logo"]>[] = [];
@@ -383,6 +493,9 @@ export function reportPdf(report: Report, logo?: BookingPdfData["logo"]): Uint8A
   };
   const right = (s: string, xRight: number, size: number, bold = false) => {
     ops += "0 g BT /" + (bold ? "F2" : "F1") + " " + size + " Tf " + (xRight - widthOf(s, size, bold)).toFixed(2) + " " + y.toFixed(2) + " Td (" + escape(s) + ") Tj ET\n";
+  };
+  const centre = (s: string, x: number, size: number, bold = false, grey = false) => {
+    ops += (grey ? "0.55 g " : "0 g ") + "BT /" + (bold ? "F2" : "F1") + " " + size + " Tf " + (x - widthOf(s, size, bold) / 2).toFixed(2) + " " + y.toFixed(2) + " Td (" + escape(s) + ") Tj ET\n";
   };
   const line = (yy: number, grey: number, w: number) => {
     ops += grey + " G " + w + " w " + M + " " + yy.toFixed(2) + " m " + (PAGE_W - M) + " " + yy.toFixed(2) + " l S\n";
@@ -419,16 +532,58 @@ export function reportPdf(report: Report, logo?: BookingPdfData["logo"]): Uint8A
 
   const table = (t: Table) => {
     const n = t.columns.length;
-    const first = n > 6 ? 118 : 150;
-    const colW = (W - first) / (n - 1);
-    const xRight = (i: number) => M + first + colW * i;
-    const size = n > 6 ? 7.5 : 8.5;
-    const rowH = size * 1.9;
+    const compact = Boolean(t.compact);
+    const first = compact ? 84 : n > 6 ? 150 : 190;
+    // Column right edges. In a day-by-day grid the day columns are narrow and the totals at the end wider.
+    const isDay = t.columns.map((c, i) => compact && i > 0 && /^\d+$/.test(c));
+    const units = t.columns.reduce((sum, _, i) => sum + (i === 0 ? 0 : compact && !isDay[i] ? 2.4 : 1), 0);
+    const unit = (W - first) / units;
+    const edges: number[] = [M + first];
+    for (let i = 1; i < n; i += 1) edges.push(edges[i - 1] + (compact && !isDay[i] ? unit * 2.4 : unit));
+    const xRight = (i: number) => edges[i];
+    // A grid's print shrinks (down to 4.2 pt) until its widest figure fits in a day column.
+    let size = compact ? 5.6 : n > 6 ? 7.5 : 8.5;
+    if (compact) {
+      const all = [...t.rows, ...(t.totals || [])];
+      const fits = (sz: number) =>
+        all.every((row) => row.every((c, i) => !isDay[i] || widthOf(cellText(c), sz, true) <= edges[i] - edges[i - 1] - 2));
+      while (size > 4.2 && !fits(size)) size = Math.round((size - 0.2) * 10) / 10;
+    }
+    const rowH = Math.max(size, 5.6) * (compact ? 1.75 : 1.9);
+    const fitted = (s: string, width: number, bold: boolean, sz: number) => {
+      let label = s;
+      while (label.length > 3 && widthOf(label, sz, bold) > width) label = label.slice(0, -2);
+      return label === s ? s : label + "…";
+    };
+    const colWidth = (i: number) => edges[i] - edges[i - 1] - 3;
+    const twoLines = (c: string) => {
+      const words = c.split(" ");
+      const half = Math.ceil(words.length / 2);
+      return [words.slice(0, half).join(" "), words.slice(half).join(" ")];
+    };
+    const wraps = (c: string, i: number) => i > 0 && !isDay[i] && widthOf(c, size, true) > colWidth(i) && c.includes(" ");
+    const headLines = t.columns.some((c, i) => wraps(c, i)) ? 2 : 1;
     const header = () => {
-      if (y - rowH * 2 < M + 30) newPage();
-      y -= rowH;
-      ops += "0.95 g " + M + " " + (y - size * 0.6).toFixed(2) + " " + W + " " + rowH.toFixed(2) + " re f\n";
-      t.columns.forEach((c, i) => (i === 0 ? text(c, M + 3, size, true) : right(c, xRight(i) - 3, size, true)));
+      const lines = headLines;
+      if (y - rowH * (lines + 1) < M + 30) newPage();
+      y -= rowH * lines;
+      ops += "0.95 g " + M + " " + (y - size * 0.6).toFixed(2) + " " + W + " " + (rowH * lines).toFixed(2) + " re f\n";
+      t.columns.forEach((c, i) => {
+        if (i === 0) return text(c, M + 3, size, true);
+        const width = colWidth(i);
+        if (wraps(c, i)) {
+          // Long labels go over two lines.
+          const [top, bottom] = twoLines(c);
+          const keep = y;
+          y += size * 1.15;
+          right(fitted(top, width, true, size), xRight(i) - 2, size, true);
+          y = keep;
+          right(fitted(bottom, width, true, size), xRight(i) - 2, size, true);
+          return;
+        }
+        if (compact && isDay[i]) centre(c, (edges[i - 1] + edges[i]) / 2, size, true);
+        else right(fitted(c, width, true, size), xRight(i) - (compact ? 2 : 3), size, true);
+      });
       line(y - size * 0.6, 0.6, 0.6);
     };
     header();
@@ -441,15 +596,19 @@ export function reportPdf(report: Report, logo?: BookingPdfData["logo"]): Uint8A
       row.forEach((c, i) => {
         const s = cellText(c);
         if (i === 0) {
-          let label = s;
-          while (label.length > 3 && widthOf(label, size, bold) > first - 8) label = label.slice(0, -2);
-          text(label === s ? s : label + "…", M + 3, size, bold);
-        } else right(s, xRight(i) - 3, size, bold);
+          text(fitted(s, first - 6, bold, size), M + 3, size, bold);
+          return;
+        }
+        if (compact && (c === "out" || c === "ws")) {
+          ops += (c === "out" ? "0.85 0.92 0.83 rg " : "0.99 0.87 0.75 rg ") + (edges[i - 1] + 0.4).toFixed(2) + " " + (y - size * 0.55).toFixed(2) + " " + (edges[i] - edges[i - 1] - 0.8).toFixed(2) + " " + (rowH - 0.6).toFixed(2) + " re f\n";
+        }
+        if (compact && isDay[i] && typeof c === "string") centre(s, (edges[i - 1] + edges[i]) / 2, size, bold || c === "ws", c === "in");
+        else right(s, xRight(i) - (compact ? 2 : 3), size, bold);
       });
       line(y - size * 0.6, bold ? 0.6 : 0.88, bold ? 0.6 : 0.4);
     };
     t.rows.forEach((row) => draw(row, false));
-    if (t.total) draw(t.total, true);
+    (t.totals || []).forEach((row) => draw(row, true));
   };
 
   report.blocks.forEach((block, index) => {

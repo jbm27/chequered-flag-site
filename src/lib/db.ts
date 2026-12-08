@@ -43,6 +43,7 @@ import {
   deskDeliveryQuote,
   cleanInsurer,
   emptyInsurer,
+  formatDayShort,
   type InsurerDetails,
 } from "./hire";
 
@@ -216,6 +217,19 @@ async function setup() {
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_number integer;
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_date date;
     CREATE UNIQUE INDEX IF NOT EXISTS bookings_invoice_number_idx ON bookings (invoice_number) WHERE invoice_number IS NOT NULL;
+    -- Invoice versions (Homer, 8 Dec 2026): once a booking has an invoice number, an edit that changes what the
+    -- invoice shows (dates, vehicle, driver, prices or the insurance details) keeps the number, adds one to the
+    -- version and records what changed, by whom and when.
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_version integer NOT NULL DEFAULT 1;
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_revised_on date;
+    CREATE TABLE IF NOT EXISTS invoice_revisions (
+      booking_id uuid NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+      version integer NOT NULL,
+      changed_at timestamptz NOT NULL DEFAULT now(),
+      changed_by text NOT NULL DEFAULT '',
+      changes text NOT NULL DEFAULT '',
+      PRIMARY KEY (booking_id, version)
+    );
     CREATE TABLE IF NOT EXISTS hire_settings (
       key text PRIMARY KEY,
       value text NOT NULL,
@@ -1263,6 +1277,16 @@ function mapStaff(row: Record<string, unknown>): StaffBooking {
     hasAuthorisation: Boolean(row.has_authorisation),
     invoiceNumber: row.invoice_number === null || row.invoice_number === undefined ? null : Number(row.invoice_number),
     invoiceDate: row.invoice_date ? String(row.invoice_date).slice(0, 10) : "",
+    invoiceVersion: Number(row.invoice_version || 1),
+    invoiceRevisedOn: row.invoice_revised_on ? String(row.invoice_revised_on).slice(0, 10) : "",
+    invoiceRevisions: Array.isArray(row.invoice_revisions)
+      ? (row.invoice_revisions as { version: number; at: string; by: string; changes: string }[]).map((r) => ({
+          version: Number(r.version),
+          at: String(r.at || ""),
+          by: String(r.by || ""),
+          changes: String(r.changes || ""),
+        }))
+      : [],
     discountNote: String(row.discount_note || ""),
     discountBy: String(row.discount_by || ""),
     discountAt: row.discount_at ? new Date(String(row.discount_at)).toISOString() : "",
@@ -1288,6 +1312,7 @@ export async function listBookings() {
             ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
             source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
             overlap_approved, overlap_note, overlap_by, insurer, invoice_number, invoice_date::text,
+            invoice_version, invoice_revised_on::text, ${INVOICE_REVISIONS_SQL},
             EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation,
             EXISTS (SELECT 1 FROM booking_documents d WHERE d.booking_id = bookings.id) AS has_documents,
             COALESCE((SELECT d.drivers->0->>'fromFile' = 'true' FROM booking_documents d WHERE d.booking_id = bookings.id), false)
@@ -1728,6 +1753,7 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
     const prefix = added ? added[0].trim() + " " : "";
     const body = note.replace(/^Added on the desk by [a-z0-9._-]+?\.(\s|$)\s*/i, "");
     const staffNote = (prefix + (body ? body + " · " + stamp : stamp)).slice(0, 500);
+    const invoiceBefore = await invoiceSnapshot(client, id);
 
     await client.query(
       `UPDATE bookings
@@ -1771,6 +1797,7 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
     if (raw.insurer !== undefined) {
       await client.query(`UPDATE bookings SET insurer = $2::jsonb WHERE id = $1`, [id, insurerEdit ? JSON.stringify(insurerEdit) : null]);
     }
+    await recordInvoiceRevision(client, id, invoiceBefore, editedBy);
     await client.query("COMMIT");
     return { ok: true, total };
   } catch (error) {
@@ -2046,6 +2073,8 @@ export async function allocateVehicle(
         );
       }
       const today = todayNairobi();
+      const mineBefore = await invoiceSnapshot(client, row.id);
+      const otherBefore = await invoiceSnapshot(client, other.id);
       await client.query(
         `UPDATE bookings SET vehicle_id = $2, model_name = $3, ${note("$4")} WHERE id::text = $1`,
         [id, chosen.id, chosen.model, "Swapped plates with " + other.reference + ": now " + chosen.plate + ", by " + by + " on " + today + "."],
@@ -2054,6 +2083,8 @@ export async function allocateVehicle(
         `UPDATE bookings SET vehicle_id = $2, model_name = $3, ${note("$4")} WHERE id::text = $1`,
         [other.id, mine.id, mine.model, "Swapped plates with " + row.reference + ": now " + mine.plate + ", by " + by + " on " + today + "."],
       );
+      await recordInvoiceRevision(client, row.id, mineBefore, by);
+      await recordInvoiceRevision(client, other.id, otherBefore, by);
       await client.query("COMMIT");
       return { ok: true, reference: row.reference, plate: chosen.plate, overlap: "", swapped: { reference: other.reference, plate: mine.plate } };
     }
@@ -2068,6 +2099,7 @@ export async function allocateVehicle(
     const stamp =
       chosen.plate + (chosen.model !== row.model_name ? " (" + chosen.model + ")" : "") + " allocated by " + by + " on " + todayNairobi() +
       (chosen.clash ? ", overlapping " + chosen.clash + " (approved)" : "") + ".";
+    const invoiceBefore = await invoiceSnapshot(client, row.id);
     await client.query(
       `UPDATE bookings
        SET vehicle_id = $2, model_name = $7,
@@ -2076,6 +2108,7 @@ export async function allocateVehicle(
        WHERE id::text = $1`,
       [id, chosen.id, stamp, Boolean(chosen.clash), chosen.clash ? overlapNote : "", chosen.clash ? by : "", chosen.model],
     );
+    await recordInvoiceRevision(client, row.id, invoiceBefore, by);
     await client.query("COMMIT");
     return { ok: true, reference: row.reference, plate: chosen.plate, overlap: chosen.clash, swapped: null };
   } catch (error) {
@@ -3252,7 +3285,8 @@ export async function issueInvoice(bookingId: string) {
     const found = await client.query(`SELECT status, invoice_number FROM bookings WHERE id = $1 FOR UPDATE`, [bookingId]);
     const row = found.rows[0];
     if (!row) throw staffError("That booking was not found.", 404);
-    if (row.status !== "pending" && row.status !== "confirmed") {
+    // A new invoice only for a held or paid booking; one already made can always be downloaded again.
+    if (row.invoice_number === null && row.status !== "pending" && row.status !== "confirmed") {
       throw staffError("Invoices are for held or paid bookings. Hold the vehicle first.", 400);
     }
     if (row.invoice_number === null) {
@@ -3278,6 +3312,135 @@ export async function issueInvoice(bookingId: string) {
   return { booking, vehicleMake: vehicle?.make || booking.model };
 }
 
+const INVOICE_REVISIONS_SQL = `(SELECT json_agg(json_build_object('version', r.version, 'at', r.changed_at, 'by', r.changed_by, 'changes', r.changes) ORDER BY r.version)
+              FROM invoice_revisions r WHERE r.booking_id = bookings.id) AS invoice_revisions`;
+
+// ---------- Invoice versions ----------
+// What an invoice shows, read inside the edit's transaction before and after the change.
+type InvoiceSnapshot = {
+  invoice_number: number | null;
+  vehicle_id: string | null;
+  customer_name: string;
+  pickup_on: string;
+  return_on: string;
+  pickup_time: string;
+  return_time: string;
+  hire_total: number;
+  insurance_total: number;
+  delivery_fee: number | null;
+  discount: number;
+  total_due: number;
+  insurer: Record<string, unknown> | null;
+};
+
+async function invoiceSnapshot(client: PoolClient, id: string): Promise<InvoiceSnapshot | null> {
+  const found = await client.query<InvoiceSnapshot>(
+    `SELECT invoice_number, vehicle_id, customer_name, pickup_on::text, return_on::text, pickup_time, return_time,
+            hire_total, insurance_total, delivery_fee, discount, total_due, insurer
+     FROM bookings WHERE id = $1`,
+    [id],
+  );
+  return found.rows[0] || null;
+}
+
+const INSURER_LABELS: Record<string, string> = {
+  company: "Company",
+  kraPin: "KRA PIN",
+  address: "Company address",
+  contactName: "Contact",
+  contactPhone: "Contact phone",
+  contactEmail: "Contact email",
+  claimRef: "Claim / LPO ref",
+  authorisedBy: "Authorised by",
+  authorisedOn: "Authorised on",
+  authorisedHow: "How authorised",
+  authorisationRef: "Authorisation ref",
+  paymentDays: "Payment days",
+};
+
+// The changes in plain words, e.g. "Return 12 Dec → 19 Dec; Total KSh 30,000 → KSh 45,000".
+export function invoiceChanges(before: InvoiceSnapshot, after: InvoiceSnapshot): string[] {
+  const changes: string[] = [];
+  const when = (day: string, time: string) => formatDayShort(day) + (time ? " " + time : "");
+  if (before.pickup_on !== after.pickup_on || before.pickup_time !== after.pickup_time) {
+    changes.push("Pick-up " + when(before.pickup_on, before.pickup_time) + " → " + when(after.pickup_on, after.pickup_time));
+  }
+  if (before.return_on !== after.return_on || before.return_time !== after.return_time) {
+    changes.push("Return " + when(before.return_on, before.return_time) + " → " + when(after.return_on, after.return_time));
+  }
+  if (before.vehicle_id !== after.vehicle_id) {
+    const plate = (vid: string | null) => (vid ? vehicleById(vid)?.plate || vid : "none");
+    changes.push("Vehicle " + plate(before.vehicle_id) + " → " + plate(after.vehicle_id));
+  }
+  if (before.customer_name !== after.customer_name) changes.push("Driver " + before.customer_name + " → " + after.customer_name);
+  const money: [keyof InvoiceSnapshot, string][] = [
+    ["hire_total", "Car rental"],
+    ["insurance_total", "Damage waiver"],
+    ["delivery_fee", "Delivery"],
+    ["discount", "Discount"],
+    ["total_due", "Total"],
+  ];
+  for (const [key, label] of money) {
+    const a = Number(before[key] || 0);
+    const b = Number(after[key] || 0);
+    if (a !== b) changes.push(label + " " + ksh(a) + " → " + ksh(b));
+  }
+  const ins = (snap: InvoiceSnapshot) => (snap.insurer && typeof snap.insurer === "object" ? snap.insurer : null);
+  const bi = ins(before);
+  const ai = ins(after);
+  if (!bi && ai) changes.push("Now billed to " + String(ai.company || "an insurance company"));
+  else if (bi && !ai) changes.push("No longer billed to " + String(bi.company || "the insurance company"));
+  else if (bi && ai) {
+    for (const [key, label] of Object.entries(INSURER_LABELS)) {
+      const a = String(bi[key] ?? "").trim();
+      const b = String(ai[key] ?? "").trim();
+      if (a !== b) changes.push(label + " " + (a || "–") + " → " + (b || "–"));
+    }
+  }
+  return changes;
+}
+
+// Called inside the edit's transaction. Only bookings that already have an invoice number get a new version.
+async function recordInvoiceRevision(client: PoolClient, id: string, before: InvoiceSnapshot | null, by: string) {
+  if (!before || before.invoice_number === null) return;
+  const after = await invoiceSnapshot(client, id);
+  if (!after) return;
+  const changes = invoiceChanges(before, after);
+  if (!changes.length) return;
+  const bumped = await client.query<{ invoice_version: number }>(
+    `UPDATE bookings SET invoice_version = invoice_version + 1, invoice_revised_on = $2::date WHERE id = $1 RETURNING invoice_version`,
+    [id, todayNairobi()],
+  );
+  await client.query(
+    `INSERT INTO invoice_revisions (booking_id, version, changed_by, changes) VALUES ($1, $2, $3, $4)
+     ON CONFLICT (booking_id, version) DO UPDATE SET changed_at = now(), changed_by = EXCLUDED.changed_by, changes = EXCLUDED.changes`,
+    [id, bumped.rows[0].invoice_version, by.slice(0, 60), changes.join("; ").slice(0, 2000)],
+  );
+}
+
+// Every invoice made for one vehicle, newest first (Vehicle records → Invoices folder).
+export async function invoicesForVehicle(vehicleId: string): Promise<StaffBooking[]> {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const result = await db.query(
+    `SELECT id, reference, vehicle_id, model_name, customer_name, email, phone,
+            pickup_on::text, return_on::text, pickup_time, return_time, pickup_location,
+            delivery_mode, delivery_summary, delivery_detail, delivery_manual,
+            days, daily_rate, hire_total, insurance_total, delivery_fee, total_due,
+            ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
+            source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
+            overlap_approved, overlap_note, overlap_by, insurer, invoice_number, invoice_date::text,
+            invoice_version, invoice_revised_on::text, ${INVOICE_REVISIONS_SQL},
+            EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation
+     FROM bookings WHERE vehicle_id = $1 AND invoice_number IS NOT NULL
+     ORDER BY invoice_date DESC NULLS LAST, invoice_number DESC
+     LIMIT 500`,
+    [vehicleId],
+  );
+  return result.rows.map((row) => mapStaff(row));
+}
+
 async function listBookingById(id: string): Promise<StaffBooking | null> {
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
@@ -3289,6 +3452,7 @@ async function listBookingById(id: string): Promise<StaffBooking | null> {
             ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
             source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
             overlap_approved, overlap_note, overlap_by, insurer, invoice_number, invoice_date::text,
+            invoice_version, invoice_revised_on::text, ${INVOICE_REVISIONS_SQL},
             EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation
      FROM bookings WHERE id = $1`,
     [id],

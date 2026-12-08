@@ -5,6 +5,7 @@ import {
   databaseConfigured,
   httpStatus,
   invoiceSettings,
+  invoicesForVehicle,
   issueInvoice,
   publicError,
   setNextInvoiceNumber,
@@ -16,7 +17,7 @@ export const dynamic = "force-dynamic";
 
 const COOKIE = "cf_hire_session";
 
-// Invoices (desk → Customer log). GET: the next invoice number. POST {action: "issue", bookingId}: gives the booking
+// Invoices (desk → Customer log). GET: the next invoice number; GET ?vehicle=<id>: that vehicle's invoices. POST {action: "issue", bookingId}: gives the booking
 // its invoice number if it has none, and returns what the invoice needs. POST {action: "setNext", value}: Homer or
 // James set the next invoice number.
 async function requireStaff() {
@@ -29,10 +30,16 @@ async function requireStaff() {
   return staff;
 }
 
-export async function GET() {
+export async function GET(request: Request) {
   if (!databaseConfigured()) return NextResponse.json({ error: "Bookings are not connected yet." }, { status: 503 });
   try {
     await requireStaff();
+    // ?vehicle=<id>: every invoice made for that vehicle (Vehicle records → Invoices).
+    const vehicle = new URL(request.url).searchParams.get("vehicle");
+    if (vehicle !== null) {
+      const invoices = await invoicesForVehicle(vehicle.trim().slice(0, 40));
+      return NextResponse.json({ invoices }, { headers: { "Cache-Control": "no-store" } });
+    }
     return NextResponse.json(await invoiceSettings(), { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     return NextResponse.json({ error: publicError(error) }, { status: httpStatus(error) });

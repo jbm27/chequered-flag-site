@@ -728,6 +728,9 @@ export type StaffBooking = {
   hasAuthorisation?: boolean; // the company's authorisation (letter, email or LPO) is attached
   invoiceNumber?: number | null; // set the first time the invoice is downloaded, counting up (Customer log)
   invoiceDate?: string; // YYYY-MM-DD
+  invoiceVersion?: number; // 1, then one more each time an edit changes what the invoice shows
+  invoiceRevisedOn?: string; // YYYY-MM-DD of the latest version
+  invoiceRevisions?: { version: number; at: string; by: string; changes: string }[];
 };
 
 // Insurance company bookings (Homer, 8 Dec 2026). The company pays after the car is taken, usually within a month,

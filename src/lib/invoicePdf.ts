@@ -27,6 +27,10 @@ export type InvoiceData = {
   balance: string;
   terms: string[];
   notes: string;
+  // Version 2 and up: the invoice was changed after it was first made (same number). revised is dd/mm/yyyy.
+  version?: number;
+  revised?: string;
+  changes?: string;
   logo?: DocImage | null;
 };
 
@@ -122,6 +126,9 @@ export function invoiceFromBooking(booking: StaffBooking, make: string, logo?: D
     balance: ksh(balance),
     terms,
     notes: [booking.plate ? booking.plate.replace(/\s/g, "") : "", ins?.claimRef ? "Claim " + ins.claimRef : ""].filter(Boolean).join(" · "),
+    version: booking.invoiceVersion || 1,
+    revised: booking.invoiceRevisedOn ? dmy(booking.invoiceRevisedOn) : "",
+    changes: booking.invoiceRevisions?.length ? booking.invoiceRevisions[booking.invoiceRevisions.length - 1].changes : "",
     logo,
   };
 }
@@ -181,6 +188,11 @@ export function buildInvoicePdf(data: InvoiceData): Uint8Array {
   box(colX, yr, right - colX, 56);
   textAt("INVOICE #" + data.number, colX + 10, yr - 24, 16, true);
   textAt("Invoice Date: " + data.date, colX + 10, yr - 42, 9);
+  const revised = (data.version || 1) > 1;
+  if (revised) {
+    rightAt("Version " + data.version, right - 10, yr - 24, 10, true);
+    rightAt("Revised: " + (data.revised || data.date), right - 10, yr - 42, 9);
+  }
   let y = yr - 56 - 26;
 
   // Prepared for and vehicle
@@ -255,9 +267,11 @@ export function buildInvoicePdf(data: InvoiceData): Uint8Array {
   y = Math.min(yPay, yTerms, blockTop - boxH) - 22;
 
   // Notes
-  box(MARGIN, y, right - MARGIN, 56);
+  const changeLines = revised && data.changes ? wrap("Version " + data.version + " (" + (data.revised || "") + "): " + data.changes, 8.5, right - MARGIN - 24, false).slice(0, 4) : [];
+  box(MARGIN, y, right - MARGIN, 56 + changeLines.length * 12);
   textAt("Notes:", MARGIN + 12, y - 18, 9, true);
   textAt(data.notes || " ", MARGIN + 12, y - 38, 9);
+  changeLines.forEach((line, i) => textAt(line, MARGIN + 12, y - 52 - i * 12, 8.5));
 
   return assemblePdf([ops], images);
 }

@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { Pool, type PoolClient } from "pg";
-import { FLEET, SALOON_MAKES, SALOON_MODEL, fleetModels, modelById, vehicleById } from "./fleet";
+import { BASE_FLEET, FLEET, SALOON_MAKES, SALOON_MODEL, applyFleetChanges, fleetModels, joinableModels, modelById, vehicleById, type FleetChange } from "./fleet";
 import {
   LICENCE_ON_FILE_MONTHS,
   MAX_DRIVERS,
@@ -286,7 +286,27 @@ async function setup() {
       PRIMARY KEY (booking_id, vehicle_id)
     );
     CREATE INDEX IF NOT EXISTS vehicle_job_logs_vehicle_idx ON vehicle_job_logs (vehicle_id);
+    -- Vehicles added or removed on the desk (Vehicle records, Homer 8 Dec 2026). added = true: a vehicle bought
+    -- since the fleet list in lib/fleet.ts. A vehicle is removed while removed_at is set; its past bookings are kept.
+    CREATE TABLE IF NOT EXISTS fleet_changes (
+      vehicle_id text PRIMARY KEY,
+      added boolean NOT NULL DEFAULT false,
+      make text NOT NULL DEFAULT '',
+      model text NOT NULL DEFAULT '',
+      plate text NOT NULL DEFAULT '',
+      category text NOT NULL DEFAULT 'saloon',
+      seats integer NOT NULL DEFAULT 5,
+      daily_rate integer NOT NULL DEFAULT 0,
+      addon integer NOT NULL DEFAULT 0,
+      added_by text NOT NULL DEFAULT '',
+      added_at timestamptz,
+      removed_by text NOT NULL DEFAULT '',
+      removed_at timestamptz
+    );
   `);
+
+  // The fleet in use: the list in lib/fleet.ts with the desk's additions and removals (before the vehicles sync).
+  await loadFleetChanges(db);
 
   for (const vehicle of FLEET) {
     await db.query(
@@ -341,7 +361,192 @@ export async function ensureReady() {
       throw error;
     });
   }
-  return globalForPg.hireReady;
+  await globalForPg.hireReady;
+  // Another server may have added or removed a vehicle: check the desk's fleet changes at most every 15 seconds.
+  if (Date.now() - fleetLoadedAt > 15_000) {
+    const db = pool();
+    if (db) await loadFleetChanges(db).catch(() => undefined);
+  }
+}
+
+let fleetLoadedAt = 0;
+
+async function loadFleetChanges(db: Pool | PoolClient) {
+  const result = await db.query(
+    `SELECT vehicle_id, added, make, model, plate, category, seats, daily_rate, addon, removed_at FROM fleet_changes`,
+  );
+  const changes: FleetChange[] = result.rows.map((row) => ({
+    vehicleId: String(row.vehicle_id),
+    added: Boolean(row.added),
+    make: String(row.make),
+    model: String(row.model),
+    plate: String(row.plate),
+    category: (["saloon", "suv", "4x4"].includes(row.category) ? row.category : "saloon") as FleetChange["category"],
+    seats: Number(row.seats),
+    rate: Number(row.daily_rate),
+    addon: Number(row.addon),
+    removedAt: row.removed_at ? new Date(row.removed_at).toISOString() : null,
+  }));
+  applyFleetChanges(changes);
+  fleetLoadedAt = Date.now();
+}
+
+// ---- Adding and removing vehicles on the desk (Vehicle records; Homer and James only, see lib/access.ts) ----
+
+export type RemovedVehicle = { id: string; make: string; plate: string; category: string; removedBy: string; removedAt: string };
+
+export async function listRemovedVehicles(): Promise<RemovedVehicle[]> {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const result = await db.query(
+    `SELECT vehicle_id, added, make, plate, category, removed_by, removed_at FROM fleet_changes
+     WHERE removed_at IS NOT NULL ORDER BY removed_at DESC`,
+  );
+  return result.rows.map((row) => {
+    const base = BASE_FLEET.find((v) => v.id === row.vehicle_id);
+    return {
+      id: String(row.vehicle_id),
+      make: row.added ? String(row.make) : base?.make || "",
+      plate: row.added ? String(row.plate) : base?.plate || "",
+      category: row.added ? String(row.category) : base?.category || "",
+      removedBy: String(row.removed_by),
+      removedAt: new Date(row.removed_at).toISOString(),
+    };
+  });
+}
+
+function cleanPlate(value: unknown) {
+  return String(value ?? "").toUpperCase().replace(/[^A-Z0-9 ]/g, "").replace(/\s+/g, " ").trim();
+}
+const plateKey = (plate: string) => plate.replace(/\s/g, "");
+
+// Add a vehicle that joins one of the models in the fleet list (its price, cover rate, seats and photo).
+export async function addFleetVehicle(
+  raw: { model?: unknown; make?: unknown; plate?: unknown; year?: unknown; km?: unknown },
+  by: string,
+) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const join = joinableModels().find((m) => m.model === String(raw.model ?? ""));
+  if (!join) throw staffError("Choose which model the vehicle is booked as.", 400);
+  const plate = cleanPlate(raw.plate);
+  if (plate.length < 5 || plate.length > 12) throw staffError("Enter the number plate, for example KDA 123B.", 400);
+  const make = join.category === "saloon" ? String(raw.make ?? "").replace(/\s+/g, " ").trim().slice(0, 60) : join.model;
+  if (make.length < 3) throw staffError("Enter the make and model, for example Toyota Axio.", 400);
+  const whole = (value: unknown) => {
+    const text = String(value ?? "").trim().replace(/[,\s]/g, "");
+    if (!text) return null;
+    return /^\d+$/.test(text) ? Number(text) : NaN;
+  };
+  const year = whole(raw.year);
+  const thisYear = Number(todayNairobi().slice(0, 4));
+  if (year !== null && (Number.isNaN(year) || year < 1950 || year > thisYear + 1)) {
+    throw staffError("Enter the year as four digits, for example 2015, or leave it blank.", 400);
+  }
+  const km = whole(raw.km);
+  if (km !== null && (Number.isNaN(km) || km > 3_000_000)) throw staffError("Enter the odometer in whole kilometres, or leave it blank.", 400);
+
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("LOCK TABLE fleet_changes IN EXCLUSIVE MODE");
+    const known = await client.query<{ id: string; plate: string; active: boolean }>(`SELECT id, plate, active FROM vehicles`);
+    const same = known.rows.find((row) => plateKey(row.plate) === plateKey(plate));
+    if (same) {
+      throw staffError(
+        same.active
+          ? plate + " is already in the fleet."
+          : plate + " was removed from the fleet. Find it under Removed vehicles and press Put back.",
+        409,
+      );
+    }
+    const numbers = known.rows.map((row) => Number(/^v(\d+)$/.exec(row.id)?.[1] || 0));
+    const id = "v" + (Math.max(0, ...numbers) + 1);
+    const model = join.category === "saloon" ? SALOON_MODEL : join.model;
+    await client.query(
+      `INSERT INTO fleet_changes (vehicle_id, added, make, model, plate, category, seats, daily_rate, addon, added_by, added_at)
+       VALUES ($1, true, $2, $3, $4, $5, $6, $7, $8, $9, now())`,
+      [id, make, model, plate, join.category, join.seats, join.rate, join.addon, by],
+    );
+    await client.query(
+      `INSERT INTO vehicles (id, model, plate, category, seats, daily_rate, addon, active) VALUES ($1, $2, $3, $4, $5, $6, $7, true)`,
+      [id, model, plate, join.category, join.seats, join.rate, join.addon],
+    );
+    await client.query(
+      `INSERT INTO vehicle_records (vehicle_id, year, odometer_km, updated_by) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (vehicle_id) DO UPDATE SET year = EXCLUDED.year, odometer_km = EXCLUDED.odometer_km, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+      [id, year, km, by],
+    );
+    await client.query("COMMIT");
+    await loadFleetChanges(db);
+    return { ok: true, id, plate, make };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+// Remove a vehicle from the fleet: it no longer takes bookings or shows on the desk. Its past bookings, records and
+// jobs are kept, and it can be put back. Refused while it is out or booked from today onwards.
+export async function removeFleetVehicle(id: string, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const vehicle = FLEET.find((v) => v.id === id);
+  if (!vehicle) throw staffError("That vehicle was not found.", 404);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT id FROM vehicles WHERE id = $1 FOR UPDATE", [id]);
+    const booked = await client.query<{ reference: string; pickup_on: string }>(
+      `SELECT reference, pickup_on::text FROM bookings
+       WHERE vehicle_id = $1 AND status IN ('pending', 'confirmed') AND return_on >= $2::date
+       ORDER BY pickup_on LIMIT 5`,
+      [id, todayNairobi()],
+    );
+    if (booked.rows.length) {
+      throw staffError(
+        vehicle.plate + " still has bookings (" + booked.rows.map((r) => r.reference).join(", ") +
+          "). Move them to another vehicle or cancel them first.",
+        409,
+      );
+    }
+    const isBase = BASE_FLEET.some((v) => v.id === id);
+    if (isBase) {
+      await client.query(
+        `INSERT INTO fleet_changes (vehicle_id, added, removed_by, removed_at) VALUES ($1, false, $2, now())
+         ON CONFLICT (vehicle_id) DO UPDATE SET removed_by = EXCLUDED.removed_by, removed_at = now()`,
+        [id, by],
+      );
+    } else {
+      await client.query(`UPDATE fleet_changes SET removed_by = $2, removed_at = now() WHERE vehicle_id = $1`, [id, by]);
+    }
+    await client.query(`UPDATE vehicles SET active = false WHERE id = $1`, [id]);
+    await client.query("COMMIT");
+    await loadFleetChanges(db);
+    return { ok: true, plate: vehicle.plate };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+// Put back a vehicle that was removed.
+export async function restoreFleetVehicle(id: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const updated = await db.query(`UPDATE fleet_changes SET removed_at = NULL, removed_by = '' WHERE vehicle_id = $1 AND removed_at IS NOT NULL`, [id]);
+  if (!updated.rowCount) throw staffError("That vehicle was not found.", 404);
+  await db.query(`UPDATE vehicles SET active = true WHERE id = $1`, [id]);
+  await loadFleetChanges(db);
+  return { ok: true };
 }
 
 function hashPassword(password: string) {
@@ -2294,7 +2499,14 @@ export async function performanceYear(year: number): Promise<PerformanceYear> {
   const records = await listVehicleRecords();
   const length = (Date.UTC(year + 1, 0, 1) - Date.UTC(year, 0, 1)) / 864e5;
   const days: PerformanceYear["days"] = {};
-  for (const vehicle of FLEET) days[vehicle.id] = Array.from({ length }, () => null);
+  // The fleet now, plus any vehicle removed since that was hired in this year (so its income is kept).
+  const yearFleet = [...FLEET];
+  for (const row of result.rows) {
+    if (yearFleet.some((v) => v.id === row.vehicle_id)) continue;
+    const gone = vehicleById(row.vehicle_id);
+    if (gone) yearFleet.push(gone);
+  }
+  for (const vehicle of yearFleet) days[vehicle.id] = Array.from({ length }, () => null);
   const start = Date.UTC(year, 0, 1);
   for (const row of result.rows) {
     const list = days[row.vehicle_id];
@@ -2333,7 +2545,7 @@ export async function performanceYear(year: number): Promise<PerformanceYear> {
     year,
     today,
     bookedAhead,
-    vehicles: FLEET.map((vehicle) => ({
+    vehicles: yearFleet.map((vehicle) => ({
       id: vehicle.id,
       plate: vehicle.plate,
       model: vehicle.make,

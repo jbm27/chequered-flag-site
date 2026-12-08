@@ -23,3 +23,10 @@ export const DISCOUNT_CODE_USERS = ["homer.johnstone", "james.boyd.moss"];
 export function canManageDiscountCodes(username: string | null | undefined) {
   return Boolean(username) && DISCOUNT_CODE_USERS.includes(String(username).trim().toLowerCase());
 }
+
+// Adding and removing vehicles in Vehicle records: only Homer and James (Dec 2026). Checked on the server.
+export const FLEET_USERS = ["homer.johnstone", "james.boyd.moss"];
+
+export function canManageFleet(username: string | null | undefined) {
+  return Boolean(username) && FLEET_USERS.includes(String(username).trim().toLowerCase());
+}

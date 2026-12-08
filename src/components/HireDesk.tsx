@@ -5,6 +5,7 @@ import { addDays, balanceOf, dayNumber, exclusiveEnd, formatDay, ksh, todayNairo
 import DeskAddBooking from "./DeskAddBooking";
 import DeskEditBooking from "./DeskEditBooking";
 import DeskVehicleEdit from "./DeskVehicleEdit";
+import DeskFleetManage, { RemoveVehicle } from "./DeskFleetManage";
 import DeskVehicleJobs from "./DeskVehicleJobs";
 import DeskMatchPayment from "./DeskMatchPayment";
 import DeskBell from "./DeskBell";
@@ -19,7 +20,7 @@ import { useCalendarScroll } from "./useCalendarScroll";
 import { bookingCodes, duplicateCodes, looksLikeMpesaCode, normaliseCode } from "../lib/payments";
 import DeskCustomers, { type LicenceOnFileRow } from "./DeskCustomers";
 import DeskPerformance from "./DeskPerformance";
-import { canManageDiscountCodes, canSeePerformance, canUseCalendarLink } from "../lib/access";
+import { canManageDiscountCodes, canManageFleet, canSeePerformance, canUseCalendarLink } from "../lib/access";
 import DeskDocuments from "./DeskDocuments";
 import WorkshopHistory from "./WorkshopHistory";
 import GateLog from "./GateLog";
@@ -284,6 +285,7 @@ export default function HireDesk() {
   const [scheduleQuery, setScheduleQuery] = useState("");
   const [hover, setHover] = useState<{ id: string; left: number; top: number; bottom: number } | null>(null);
   const [vehQuery, setVehQuery] = useState("");
+  const [fleetVersion, setFleetVersion] = useState(0);
   const [vehType, setVehType] = useState<(typeof TYPES)[number]["id"]>("all");
   const [vehOpen, setVehOpen] = useState<Record<string, boolean>>({});
   const [vehEditing, setVehEditing] = useState("");
@@ -2381,6 +2383,15 @@ export default function HireDesk() {
                   {allVehOpen ? "Close all records" : "Open all records"}
                 </button>
               </div>
+              {canManageFleet(signedIn) && (
+                <DeskFleetManage
+                  version={fleetVersion}
+                  onChanged={async (message) => {
+                    setNotice(message);
+                    await loadBookings();
+                  }}
+                />
+              )}
               <div className="grid gap-2.5 [grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr))]">
                 {vehCards.map(({ vehicle, now, next }) => {
                   const isOpen = Boolean(vehOpen[vehicle.id]);
@@ -2500,6 +2511,17 @@ export default function HireDesk() {
                               {back ? "Update record" : "Edit record"}
                             </button>
                           </div>
+                          {canManageFleet(signedIn) && (
+                            <RemoveVehicle
+                              vehicle={vehicle}
+                              booked={Boolean(now || next)}
+                              onRemoved={async (message) => {
+                                setNotice(message);
+                                setFleetVersion((n) => n + 1);
+                                await loadBookings();
+                              }}
+                            />
+                          )}
                           <DeskVehicleJobs
                             vehicleId={vehicle.id}
                             plate={vehicle.plate}

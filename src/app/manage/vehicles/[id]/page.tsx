@@ -1,6 +1,6 @@
 import { cookies } from "next/headers";
 import WorkshopHistory from "../../../../components/WorkshopHistory";
-import { databaseConfigured, staffFromToken } from "../../../../lib/db";
+import { databaseConfigured, ensureReady, staffFromToken } from "../../../../lib/db";
 import { vehicleById } from "../../../../lib/fleet";
 import { redirect } from "next/navigation";
 
@@ -30,6 +30,7 @@ export default async function HireCarPage({ params }: { params: { id: string } }
   }
   if (!staff) redirect("/manage");
 
+  await ensureReady().catch(() => undefined);
   const vehicle = vehicleById(params.id);
   if (!vehicle) {
     return (

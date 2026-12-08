@@ -144,9 +144,14 @@ export default function DeskEditBooking({
 
   const model = models.find((item) => item.id === modelId) || models[0];
   const validDates = dayNumber(pickup) !== null && dayNumber(returnOn) !== null && returnOn >= pickup;
-  // Unchanged dates and model keep the booking's stored days and price (the server does the same).
-  const unchanged = pickup === booking.pickup && returnOn === booking.returnOn && model?.name === booking.model;
-  const days = !validDates ? 0 : unchanged ? booking.days : hireDays(pickup, returnOn);
+  // Unchanged dates, times and model keep the booking's stored days and price (the server does the same).
+  const unchanged =
+    pickup === booking.pickup &&
+    returnOn === booking.returnOn &&
+    pickTime === booking.pickTime.slice(0, 5) &&
+    retTime === booking.retTime.slice(0, 5) &&
+    model?.name === booking.model;
+  const days = !validDates ? 0 : unchanged ? booking.days : hireDays(pickup, returnOn, pickTime, retTime);
   const hours = outOfHours(pickup, returnOn, pickTime, retTime);
   const holdsVehicle = booking.status === "pending" || booking.status === "confirmed";
 

@@ -205,14 +205,26 @@ export function formatDayShort(iso: string) {
   });
 }
 
-// Hire days are calendar days (Homer, 1 Dec 2026): every day from the collection date to the return date counts,
-// whatever the times. 15th → 15th = 1 day, 15th → 16th = 2 days, 15th 16:00 → 17th 09:00 = 3 days.
-// (Before, nights were counted: 15th → 16th was 1 day.) Bookings made before keep their stored days and price.
-export function hireDays(pickup: string, returnOn: string) {
+// Hire days are 24-hour periods from the collection time (Homer, 7 Dec 2026; clause 3.2 of the hire agreement).
+// Each 24 hours, or part of 24 hours, is one hire day, with at least 1 day. For example:
+//   15th 09:00 → 15th 17:00 = 8 hours = 1 day       15th 09:00 → 16th 09:00 = 24 hours = 1 day
+//   15th 09:00 → 16th 11:00 = 26 hours = 2 days     15th 16:00 → 17th 09:00 = 41 hours = 2 days
+// Without times (e.g. a date-only check), the whole days between the dates are counted (15th → 17th = 2 days).
+// Bookings made before keep their stored days and price unless their dates, times or model change.
+function minutesOf(time?: string) {
+  const match = /^(\d{1,2}):(\d{2})/.exec(time || "");
+  return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+}
+
+export function hireDays(pickup: string, returnOn: string, pickTime?: string, retTime?: string) {
   const start = dayNumber(pickup);
   const end = dayNumber(returnOn);
   if (start === null || end === null || end < start) return 0;
-  return end - start + 1;
+  const from = minutesOf(pickTime);
+  const to = minutesOf(retTime);
+  if (from === null || to === null) return Math.max(1, end - start);
+  const minutes = (end - start) * 1440 + (to - from);
+  return Math.max(1, Math.ceil(minutes / 1440));
 }
 
 export function exclusiveEnd(pickup: string, returnOn: string) {
@@ -564,7 +576,7 @@ export function assessBooking(
     return { ok: false, error: "Enter the M-Pesa transaction code, or leave it blank until you have paid." };
   }
 
-  const days = hireDays(pickup, returnOn);
+  const days = hireDays(pickup, returnOn, pickTime, retTime);
   const insure = Boolean(raw.insure) && model.addon > 0;
   const hireTotal = days * model.rate;
   const insuranceTotal = insure ? days * model.addon : 0;

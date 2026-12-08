@@ -4,9 +4,11 @@ import { useMemo, useState } from "react";
 import { mpesaCodeHint } from "../lib/payments";
 import Marked from "./Marked";
 import DeskPlateChoice, { clashesFor } from "./DeskPlateChoice";
+import PinPicker from "./PinPicker";
 import {
   addDays,
   dateProblem,
+  deskDeliveryQuote,
   exclusiveEnd,
   formatDay,
   HOURS,
@@ -16,6 +18,7 @@ import {
   outOfHours,
   PICKUP_LOCATIONS,
   todayNairobi,
+  type Pin,
   type PublicBookingResult,
   type StaffBooking,
 } from "../lib/hire";
@@ -23,6 +26,8 @@ import {
 // Staff form for adding a booking by hand, for example one taken over the phone.
 // It posts to /api/hire/staff/bookings/create, which runs the same checks, prices and vehicle
 // assignment as a website booking. Email is optional, and staff can mark it as already paid.
+// Pick-up and drop-off (Homer, 3 Dec 2026): the branch, or an address found on the map, as in Edit. Delivery and
+// collection are priced as on the website from the map pins (or typed), and the booking holds a vehicle straight away.
 
 type FleetRow = {
   id: string;
@@ -61,10 +66,10 @@ export default function DeskAddBooking({
 }) {
   const today = todayNairobi();
   const models = useMemo(() => {
-    const seen = new Map<string, { id: string; name: string; rate: number; addon: number; ids: string[] }>();
+    const seen = new Map<string, { id: string; name: string; rate: number; addon: number; category: FleetRow["category"]; ids: string[] }>();
     for (const vehicle of fleet) {
       const id = vehicle.modelId || vehicle.model;
-      const entry = seen.get(id) || { id, name: vehicle.model, rate: vehicle.rate || 0, addon: vehicle.addon || 0, ids: [] };
+      const entry = seen.get(id) || { id, name: vehicle.model, rate: vehicle.rate || 0, addon: vehicle.addon || 0, category: vehicle.category || "saloon", ids: [] };
       entry.ids.push(vehicle.id);
       seen.set(id, entry);
     }
@@ -77,9 +82,14 @@ export default function DeskAddBooking({
   const [pickTime, setPickTime] = useState("09:00");
   const [retTime, setRetTime] = useState("09:00");
   const [location, setLocation] = useState<string>(PICKUP_LOCATIONS[0]);
-  const [delivery, setDelivery] = useState<"none" | "deliver" | "both">("none");
-  const [address, setAddress] = useState("");
-  const [note, setNote] = useState("");
+  const [pickupMode, setPickupMode] = useState<"branch" | "address">("branch");
+  const [pickupAddress, setPickupAddress] = useState("");
+  const [pickupPin, setPickupPin] = useState<Pin | null>(null);
+  const [returnMode, setReturnMode] = useState<"branch" | "address">("branch");
+  const [returnAddress, setReturnAddress] = useState("");
+  const [returnPin, setReturnPin] = useState<Pin | null>(null);
+  const [deliveryFee, setDeliveryFee] = useState("");
+  const [feeTouched, setFeeTouched] = useState(false);
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [email, setEmail] = useState("");
@@ -89,6 +99,8 @@ export default function DeskAddBooking({
   const [paidSoFar, setPaidSoFar] = useState("");
   const [mpesaCode, setMpesaCode] = useState("");
   const [staffNote, setStaffNote] = useState("");
+  // Custom daily rate (Homer, 7 Dec 2026): e.g. insurance companies' backup cars at their agreed lower rate.
+  const [customRate, setCustomRate] = useState("");
   const [terms, setTerms] = useState(false);
   // Optional number plate; a booked plate needs the overlap approved with a reason.
   const [plate, setPlate] = useState("");
@@ -99,9 +111,18 @@ export default function DeskAddBooking({
 
   const model = models.find((item) => item.id === modelId) || models[0];
   const dateError = dateProblem(pickup, returnOn);
-  const days = dateError ? 0 : hireDays(pickup, returnOn);
+  const days = dateError ? 0 : hireDays(pickup, returnOn, pickTime, retTime);
   const hours = outOfHours(pickup, returnOn, pickTime, retTime);
-  const quote = delivery !== "none";
+  // Delivery and collection, priced as on the website from the map pins and the vehicle class (or typed).
+  const usesAddress = pickupMode === "address" || returnMode === "address";
+  const deliveryQuote =
+    model && usesAddress
+      ? deskDeliveryQuote(model.category, pickupMode === "address" ? pickupPin : false, returnMode === "address" ? returnPin : false)
+      : null;
+  const standardFee = !usesAddress ? 0 : deliveryQuote && deliveryQuote.complete ? deliveryQuote.fee : null;
+  const feeShown = feeTouched || standardFee === null ? deliveryFee : String(standardFee);
+  const feeText = feeShown.replace(/[,\s]/g, "");
+  const fee = usesAddress && /^\d+$/.test(feeText) ? Number(feeText) : 0;
 
   const freeCount = useMemo(() => {
     if (!model || dateError) return null;
@@ -111,28 +132,37 @@ export default function DeskAddBooking({
     ).length;
   }, [model, holds, pickup, returnOn, dateError]);
 
-  const hireTotal = model ? days * model.rate : 0;
+  const rateText = customRate.replace(/[,\s]/g, "");
+  const rateTyped = rateText !== "";
+  const rateValid = /^\d+$/.test(rateText) && Number(rateText) > 0;
+  const dayRate = model ? (rateTyped && rateValid ? Number(rateText) : model.rate) : 0;
+  const hireTotal = days * dayRate;
   const coverTotal = model && insure ? days * model.addon : 0;
-  const total = hireTotal + coverTotal;
+  const total = hireTotal + coverTotal + fee;
   const paidText = paidSoFar.replace(/,/g, "").trim();
-  const paidAmount = paid && !quote ? total : /^\d+$/.test(paidText) ? Number(paidText) : 0;
+  const paidAmount = paid ? total : /^\d+$/.test(paidText) ? Number(paidText) : 0;
   const balance = Math.max(0, total - paidAmount);
 
   async function save() {
     setError("");
     if (!model) return setError("Choose a vehicle model.");
     if (dateError) return setError(dateError);
-    const plateClashes = !quote && plate ? clashesFor(plate, pickup, returnOn, holds) : [];
-    if (!quote && freeCount === 0 && !plate) {
+    if (rateTyped && !rateValid) return setError("Enter the custom daily rate as a whole number of shillings, or leave it blank.");
+    const plateClashes = plate ? clashesFor(plate, pickup, returnOn, holds) : [];
+    if (freeCount === 0 && !plate) {
       return setError("No " + model.name + " is free for those dates. Choose other dates or another model, or choose a number plate and approve the overlap.");
     }
     if (plateClashes.length && !approveOverlap) return setError("Tick 'Approve this overlap' to use a plate that is already booked.");
     if (plateClashes.length && overlapNote.trim().length < 3) return setError("Add a short reason for the overlap.");
-    if (paid && quote) return setError("A delivery booking is saved as a quote first. Untick 'paid' and set the delivery charge on the booking.");
-    if (!(paid && !quote) && paidText && !/^\d+$/.test(paidText)) {
+    if (pickupMode === "address" && pickupAddress.trim().length < 3) return setError("Enter the delivery address.");
+    if (returnMode === "address" && returnAddress.trim().length < 3) return setError("Enter the collection address.");
+    if (usesAddress && !/^\d+$/.test(feeText)) {
+      return setError("Find the address on the map to work out the delivery charge, or type the charge (0 if it's free).");
+    }
+    if (!paid && paidText && !/^\d+$/.test(paidText)) {
       return setError("Enter the amount paid so far as a whole number of shillings, or leave it blank.");
     }
-    if (!(paid && !quote) && !quote && paidAmount > total) {
+    if (!paid && paidAmount > total) {
       return setError("The amount paid so far cannot be more than the total of " + ksh(total) + ".");
     }
     if (!terms) return setError("Tick the box to confirm the driver requirements were explained.");
@@ -148,9 +178,16 @@ export default function DeskAddBooking({
           pickTime,
           retTime,
           location,
-          delivery,
-          address: quote ? address : "",
-          note: quote ? note : "",
+          place: {
+            pickupMode,
+            pickupAddress: pickupMode === "address" ? pickupAddress : "",
+            pickupPin: pickupMode === "address" ? pickupPin : null,
+            returnMode,
+            returnAddress: returnMode === "address" ? returnAddress : "",
+            returnPin: returnMode === "address" ? returnPin : null,
+          },
+          deliveryFee: usesAddress ? feeText : "",
+          customRate: rateText,
           insure,
           name,
           email,
@@ -158,11 +195,11 @@ export default function DeskAddBooking({
           oohNote,
           mpesaCode,
           paid,
-          amountPaid: paid && !quote ? "" : paidText,
+          amountPaid: paid ? "" : paidText,
           staffNote,
           terms,
-          vehicleId: quote ? "" : plate,
-          approveOverlap: !quote && plate !== "" && clashesFor(plate, pickup, returnOn, holds).length > 0 && approveOverlap,
+          vehicleId: plate,
+          approveOverlap: plate !== "" && clashesFor(plate, pickup, returnOn, holds).length > 0 && approveOverlap,
           overlapNote,
         }),
       });
@@ -206,7 +243,7 @@ export default function DeskAddBooking({
         </div>
         <div>
           <label htmlFor="nbLoc" className={label}>
-            Pick-up location
+            Branch (pick-up and return)
           </label>
           <select id="nbLoc" value={location} onChange={(e) => setLocation(e.target.value)} className={input}>
             {PICKUP_LOCATIONS.map((item) => (
@@ -250,7 +287,7 @@ export default function DeskAddBooking({
             </select>
           </div>
         </div>
-        {model && !quote && !dateError && (
+        {model && !dateError && (
           <DeskPlateChoice
             idPrefix="nb"
             label="Number plate (optional)"
@@ -268,37 +305,96 @@ export default function DeskAddBooking({
           />
         )}
         <div>
-          <label htmlFor="nbDel" className={label}>
-            Delivery
+          <label htmlFor="nbRate" className={label}>
+            Custom price per day (optional)
           </label>
-          <select id="nbDel" value={delivery} onChange={(e) => setDelivery(e.target.value as "none" | "deliver" | "both")} className={input}>
-            <option value="none">No, they collect it</option>
-            <option value="deliver">Deliver to them</option>
-            <option value="both">Deliver and collect</option>
-          </select>
+          <input
+            id="nbRate"
+            inputMode="numeric"
+            value={customRate}
+            onChange={(e) => setCustomRate(e.target.value)}
+            placeholder={model ? "Usual " + ksh(model.rate) : ""}
+            className={input}
+          />
+          <p className="mt-1 text-xs text-[#595959]">
+            {rateTyped && rateValid && model
+              ? plural(days, "day") + " × " + ksh(dayRate) + " = " + ksh(hireTotal) + " (usual " + ksh(model.rate) + "/day)"
+              : "E.g. an insurance company's backup car. Leave blank for the usual rate."}
+          </p>
         </div>
       </div>
 
-      {quote && (
-        <div className="mt-3.5 grid gap-3.5 rounded-lg bg-[#fef7e0] p-3.5 sm:grid-cols-2">
-          <p className="text-sm text-[#5f4b00] sm:col-span-2">
-            Delivery bookings are saved as a quote and do not hold a vehicle yet. Open the booking afterwards, set the
-            delivery charge and hold the vehicle.
-          </p>
-          <div>
-            <label htmlFor="nbAddr" className={label}>
-              Delivery address
-            </label>
-            <input id="nbAddr" value={address} onChange={(e) => setAddress(e.target.value)} className={input} />
-          </div>
-          <div>
-            <label htmlFor="nbDelNote" className={label}>
-              Delivery details (optional)
-            </label>
-            <input id="nbDelNote" value={note} onChange={(e) => setNote(e.target.value)} className={input} />
-          </div>
+      {/* Pick-up and drop-off: the branch, or an address found on the map (priced as on the website) */}
+      <div className="mt-3.5 rounded-lg border border-[#e5e5e5] bg-[#fafaf8] p-3.5">
+        <strong className="block text-sm">Pick-up and drop-off</strong>
+        <div className="mt-2.5 grid gap-3.5 [grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr))]">
+          {(
+            [
+              ["Pick-up", pickupMode, setPickupMode, pickupAddress, setPickupAddress, "Collect from the " + location + " branch", "Deliver to an address", "nbPickAddr", "Delivery address", pickupPin, setPickupPin, "nbd"],
+              ["Drop-off", returnMode, setReturnMode, returnAddress, setReturnAddress, "Return to the " + location + " branch", "Collect from an address", "nbRetAddr", "Collection address", returnPin, setReturnPin, "nbc"],
+            ] as const
+          ).map(([title, value, setValue, addr, setAddr, branchText, addressText, id, addrLabel, pin, setPin, pinId]) => (
+            <fieldset key={title} className="min-w-0">
+              <legend className={label}>{title}</legend>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="radio" name={id} checked={value === "branch"} onChange={() => setValue("branch")} className="h-4 w-4" />
+                {branchText}
+              </label>
+              <label className="mt-1 flex items-center gap-2 text-sm">
+                <input type="radio" name={id} checked={value === "address"} onChange={() => setValue("address")} className="h-4 w-4" />
+                {addressText}
+              </label>
+              {value === "address" && (
+                <div className="mt-2">
+                  <label htmlFor={id} className={label}>
+                    {addrLabel}
+                  </label>
+                  <input id={id} value={addr} onChange={(e) => setAddr(e.target.value)} placeholder="e.g. Westlands, Mpaka Road, Apartment 4B" className={input} />
+                  <div className="mt-2 rounded-lg border border-[#e5e5e5] bg-white p-2.5">
+                    <PinPicker
+                      idPrefix={pinId}
+                      searchLabel={"Find the " + addrLabel.toLowerCase() + " on the map (works out the charge)"}
+                      placeholder="Address, area or landmark, e.g. Village Market, Gigiri"
+                      pin={pin}
+                      onChange={(point, name) => {
+                        setPin(point);
+                        setAddr(name);
+                        setFeeTouched(false);
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+            </fieldset>
+          ))}
         </div>
-      )}
+        {usesAddress && (
+          <div className="mt-3 grid gap-2 sm:grid-cols-[220px_minmax(0,1fr)] sm:items-end">
+            <div>
+              <label htmlFor="nbFee" className={label}>
+                Delivery and collection (KSh)
+              </label>
+              <input
+                id="nbFee"
+                inputMode="numeric"
+                value={feeShown}
+                onChange={(e) => {
+                  setFeeTouched(true);
+                  setDeliveryFee(e.target.value);
+                }}
+                placeholder="0 if free"
+                className={input}
+              />
+            </div>
+            <p className={"text-xs " + (deliveryQuote && deliveryQuote.complete ? "text-[#3f3f3f]" : "font-bold text-[#7a3e00]")}>
+              {deliveryQuote && deliveryQuote.complete
+                ? "Worked out as on the website: " + deliveryQuote.breakdown + ". Total " + ksh(deliveryQuote.fee) + "." +
+                  (feeTouched && standardFee !== null && fee !== standardFee ? " You've typed a different charge." : "")
+                : "Find each address on the map to work out the charge as on the website, or type the charge."}
+            </p>
+          </div>
+        )}
+      </div>
 
       {hours.any && (
         <div className="mt-3.5 rounded-lg border border-[#f3d57a] bg-[#fef7e0] p-3.5 text-sm text-[#5f4b00]">
@@ -353,7 +449,7 @@ export default function DeskAddBooking({
             Collision damage waiver ({ksh(model.addon)}/day)
           </label>
         )}
-        {!quote && (
+        {(
           <label className="flex items-center gap-2">
             <input type="checkbox" checked={paid} onChange={(e) => setPaid(e.target.checked)} className="h-5 w-5" />
             Full payment already received and checked
@@ -365,7 +461,7 @@ export default function DeskAddBooking({
         </label>
       </div>
       <div className="mt-3 grid max-w-[660px] gap-3 [grid-template-columns:repeat(auto-fit,minmax(200px,1fr))]">
-        {!(paid && !quote) && (
+        {!paid && (
           <div>
             <label htmlFor="nbPaid" className={label}>
               Paid so far, KSh (optional)
@@ -380,7 +476,7 @@ export default function DeskAddBooking({
             />
           </div>
         )}
-        {!quote && (
+        {(
           <div>
             <label htmlFor="nbMpesa" className={label}>
               M-Pesa code (optional)
@@ -398,15 +494,15 @@ export default function DeskAddBooking({
           ) : (
             <>
               <strong>{model?.name}</strong> · {plural(days, "day")} · hire {ksh(hireTotal)}
-              {coverTotal ? " + cover " + ksh(coverTotal) : ""} = <strong>{ksh(total)}</strong>
-              {quote ? " plus delivery (set later)" : ""}
+              {rateTyped && rateValid ? " (custom " + ksh(dayRate) + "/day)" : ""}
+              {coverTotal ? " + cover " + ksh(coverTotal) : ""}
+              {usesAddress ? " + delivery " + ksh(fee) : ""} = <strong>{ksh(total)}</strong>
               {paidAmount > 0 && (
                 <span className="block">
                   Paid so far {ksh(paidAmount)} · <strong>Balance {ksh(balance)}</strong>
-                  {quote ? " plus delivery" : ""}
                 </span>
               )}
-              {freeCount !== null && !quote && (
+              {freeCount !== null && (
                 <span className={"font-bold " + (freeCount > 0 ? "text-[#0d5a2a]" : "text-[#a50e0e]")}>
                   {" · "}
                   {freeCount > 0 ? freeCount + " of " + (model?.ids.length || 0) + " free" : "None free on these dates"}
@@ -420,7 +516,7 @@ export default function DeskAddBooking({
             Cancel
           </button>
           <button type="button" onClick={save} disabled={saving} className={btnDark}>
-            {saving ? "Saving…" : quote ? "Save as quote" : paid ? "Save as paid" : "Save and hold vehicle"}
+            {saving ? "Saving…" : paid ? "Save as paid" : "Save and hold vehicle"}
           </button>
         </div>
       </div>

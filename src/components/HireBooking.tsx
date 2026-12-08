@@ -36,6 +36,7 @@ import {
   DELIVERY_LABELS,
   deliveryCharge,
   formatDay,
+  hireDays,
   HOURS,
   hoursReason,
   ksh,
@@ -267,7 +268,8 @@ export default function HireBooking({ modelCount = 9 }: { modelCount?: number })
     note,
     category: selected?.category,
   });
-  const days = availability?.days || 0;
+  // Hire days: 24-hour periods from the pick-up time (the server works it out the same way when booking).
+  const days = availability ? hireDays(pickup, returnOn, pickTime, retTime) : 0;
   const hireTotal = selected ? days * selected.rate : 0;
   const insuranceTotal = selected && insure === true ? days * selected.addon : 0;
   const coverMissing = Boolean(selected && selected.addon > 0 && insure === null);
@@ -320,7 +322,7 @@ export default function HireBooking({ modelCount = 9 }: { modelCount?: number })
       const response = await fetch("/api/hire/discount", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code, modelId: selectedId, pickup, returnOn }),
+        body: JSON.stringify({ code, modelId: selectedId, pickup, returnOn, pickTime, retTime }),
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || "That discount code couldn't be checked.");
@@ -568,7 +570,7 @@ export default function HireBooking({ modelCount = 9 }: { modelCount?: number })
 
   function pickDay(day: string) {
     const sameDay = returnOn === pickup;
-    const span = sameDay ? 0 : Math.max(1, availability?.days || 1);
+    const span = sameDay ? 0 : Math.max(1, (dayNumber(returnOn) ?? 0) - (dayNumber(pickup) ?? 0));
     setPickup(day);
     setReturnOn(sameDay ? day : addDays(day, span));
   }
@@ -588,7 +590,7 @@ export default function HireBooking({ modelCount = 9 }: { modelCount?: number })
   const wa = "https://wa.me/" + CONTACT.whatsappE164.replace(/\D/g, "");
   const tel = "tel:" + CONTACT.phoneE164.replace(/\s/g, "");
   const summaryLine = availability
-    ? plural(availability.days) +
+    ? plural(days) +
       " · " +
       formatDay(pickup) +
       " to " +

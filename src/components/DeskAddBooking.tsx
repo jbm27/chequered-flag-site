@@ -5,6 +5,7 @@ import { mpesaCodeHint } from "../lib/payments";
 import Marked from "./Marked";
 import DeskPlateChoice, { clashesFor } from "./DeskPlateChoice";
 import PinPicker from "./PinPicker";
+import DeskInsurerFields from "./DeskInsurerFields";
 import {
   addDays,
   dateProblem,
@@ -20,6 +21,7 @@ import {
   todayNairobi,
   type Pin,
   type PublicBookingResult,
+  type InsurerDetails,
   type StaffBooking,
 } from "../lib/hire";
 
@@ -99,6 +101,8 @@ export default function DeskAddBooking({
   const [paidSoFar, setPaidSoFar] = useState("");
   const [mpesaCode, setMpesaCode] = useState("");
   const [staffNote, setStaffNote] = useState("");
+  // Booked by an insurance company (Homer, 8 Dec 2026): null for an ordinary customer.
+  const [insurer, setInsurer] = useState<InsurerDetails | null>(null);
   // Custom daily rate (Homer, 7 Dec 2026): e.g. insurance companies' backup cars at their agreed lower rate.
   const [customRate, setCustomRate] = useState("");
   const [terms, setTerms] = useState(false);
@@ -165,6 +169,7 @@ export default function DeskAddBooking({
     if (!paid && paidAmount > total) {
       return setError("The amount paid so far cannot be more than the total of " + ksh(total) + ".");
     }
+    if (insurer && insurer.company.trim().length < 2) return setError("Enter the insurance company's name, or untick Booked by an insurance company.");
     if (!terms) return setError("Tick the box to confirm the driver requirements were explained.");
     setSaving(true);
     try {
@@ -188,6 +193,7 @@ export default function DeskAddBooking({
           },
           deliveryFee: usesAddress ? feeText : "",
           customRate: rateText,
+          insurer: insurer || undefined,
           insure,
           name,
           email,
@@ -418,7 +424,7 @@ export default function DeskAddBooking({
       <div className="mt-3.5 grid gap-3.5 [grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr))]">
         <div>
           <label htmlFor="nbName" className={label}>
-            Customer name
+            {insurer ? "Driver taking the car" : "Customer name"}
           </label>
           <input id="nbName" value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" className={input} />
         </div>
@@ -440,6 +446,10 @@ export default function DeskAddBooking({
           </label>
           <input id="nbNote" value={staffNote} onChange={(e) => setStaffNote(e.target.value)} placeholder="e.g. Booked by phone" className={input} />
         </div>
+      </div>
+
+      <div className="mt-3.5">
+        <DeskInsurerFields idPrefix="nbIns" value={insurer} onChange={setInsurer} />
       </div>
 
       <div className="mt-3.5 flex flex-wrap gap-x-6 gap-y-2.5 text-sm">

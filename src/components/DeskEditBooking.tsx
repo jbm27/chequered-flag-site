@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { mpesaCodeHint } from "../lib/payments";
 import DeskDrivers, { driversPayload, driversProblem, type DriverRow } from "./DeskDrivers";
 import PinPicker from "./PinPicker";
+import DeskInsurerFields from "./DeskInsurerFields";
 import {
   dayNumber,
   exclusiveEnd,
@@ -17,6 +18,7 @@ import {
   PICKUP_LOCATIONS,
   pinsFromDetail,
   type Pin,
+  type InsurerDetails,
   type StaffBooking,
   type VehicleCategory,
 } from "../lib/hire";
@@ -111,6 +113,7 @@ export default function DeskEditBooking({
   const [oohNote, setOohNote] = useState(booking.oohNote);
   const [mpesaCode, setMpesaCode] = useState(booking.mpesaCode);
   const [paidSoFar, setPaidSoFar] = useState(String(booking.amountPaid || 0));
+  const [insurer, setInsurer] = useState<InsurerDetails | null>(booking.insurer || null);
   const [staffNote, setStaffNote] = useState(editableNote(booking.staffNote));
   const isQuote = booking.status === "quote";
   const mode = booking.deliveryMode || (booking.deliverySummary.startsWith("Collect at") ? "none" : "deliver");
@@ -254,6 +257,7 @@ export default function DeskEditBooking({
           oohNote,
           mpesaCode,
           staffNote,
+          insurer,
           deliveryFee: feeEditable ? feeShown : undefined,
           amountPaid: paidText || "0",
           hireTotal: !isQuote && hireTouched ? String(hireTotal) : "",
@@ -356,7 +360,7 @@ export default function DeskEditBooking({
         </div>
         <div>
           <label htmlFor="ebName" className={label}>
-            Customer name
+            {insurer ? "Driver taking the car" : "Customer name"}
           </label>
           <input id="ebName" value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" className={input} />
         </div>
@@ -391,6 +395,10 @@ export default function DeskEditBooking({
           </label>
           <input id="ebNote" value={staffNote} onChange={(e) => setStaffNote(e.target.value)} className={input} />
         </div>
+      </div>
+
+      <div className="mt-3.5">
+        <DeskInsurerFields idPrefix={"ebIns" + booking.id.slice(0, 6)} value={insurer} onChange={setInsurer} />
       </div>
 
       {hours.any && (

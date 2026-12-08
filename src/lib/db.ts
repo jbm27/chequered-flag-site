@@ -41,6 +41,9 @@ import {
   type VehicleCategory,
   ksh,
   deskDeliveryQuote,
+  cleanInsurer,
+  emptyInsurer,
+  type InsurerDetails,
 } from "./hire";
 
 const SESSION_DAYS = 14;
@@ -206,6 +209,28 @@ async function setup() {
     ALTER TABLE staff_users ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'staff';
     -- Who set the price by hand on the desk (Edit → Price). '' means the standard price (days × daily rate).
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS price_set_by text NOT NULL DEFAULT '';
+    -- Insurance company bookings and invoices (Homer, 8 Dec 2026). insurer: the company's details and who
+    -- authorised the hire (lib/hire.ts InsurerDetails); null for an ordinary customer. invoice_number: given the
+    -- first time the invoice is downloaded, counting up from the starting number in hire_settings.
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS insurer jsonb;
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_number integer;
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_date date;
+    CREATE UNIQUE INDEX IF NOT EXISTS bookings_invoice_number_idx ON bookings (invoice_number) WHERE invoice_number IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS hire_settings (
+      key text PRIMARY KEY,
+      value text NOT NULL,
+      updated_by text NOT NULL DEFAULT '',
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    -- The insurance company's authorisation (a letter, email or LPO as a PDF or photo), one per booking.
+    CREATE TABLE IF NOT EXISTS insurer_authorisations (
+      booking_id uuid PRIMARY KEY REFERENCES bookings(id) ON DELETE CASCADE,
+      file bytea NOT NULL,
+      mime text NOT NULL,
+      file_name text NOT NULL DEFAULT '',
+      uploaded_by text NOT NULL DEFAULT '',
+      uploaded_at timestamptz NOT NULL DEFAULT now()
+    );
     CREATE INDEX IF NOT EXISTS bookings_vehicle_status_idx ON bookings (vehicle_id, status);
     CREATE INDEX IF NOT EXISTS bookings_created_idx ON bookings (created_at DESC);
     -- Licence photos, extra drivers and the signed hire agreement for a website booking (one row per booking).
@@ -879,6 +904,8 @@ export async function createBooking(
     // Desk only (Add booking): a custom price per day instead of the usual rate, e.g. an insurance company's backup
     // car. The hire charge is days × this rate, and the booking shows who set the price (as an Edit price change does).
     customRate?: { rate: unknown; by: string };
+    // Desk only: booked by an insurance company (details checked with cleanInsurer).
+    insurer?: unknown;
   },
 ): Promise<PublicBookingResult> {
   await ensureReady();
@@ -893,6 +920,12 @@ export async function createBooking(
     throw error;
   }
   const booking = assessed.booking;
+  let insurer: InsurerDetails | null = null;
+  if (opts?.insurer) {
+    const cleaned = cleanInsurer(opts.insurer);
+    if ("error" in cleaned) throw staffError(cleaned.error, 400);
+    insurer = cleaned.insurer;
+  }
   let priceSetBy = "";
   let dailyRate = booking.model.rate;
   if (opts?.customRate) {
@@ -1060,6 +1093,7 @@ export async function createBooking(
       }
     }
     if (!inserted) throw new Error("Could not save the booking. Please try again.");
+    if (insurer) await client.query(`UPDATE bookings SET insurer = $2::jsonb WHERE id = $1`, [bookingId, JSON.stringify(insurer)]);
     if (opts?.documents) {
       await client.query(
         `INSERT INTO booking_documents (booking_id, drivers, signature, agreement_version, schedule)
@@ -1225,6 +1259,10 @@ function mapStaff(row: Record<string, unknown>): StaffBooking {
     overlapApproved: Boolean(row.overlap_approved),
     overlapNote: String(row.overlap_note || ""),
     overlapBy: String(row.overlap_by || ""),
+    insurer: row.insurer && typeof row.insurer === "object" ? { ...emptyInsurer(), ...(row.insurer as object) } : null,
+    hasAuthorisation: Boolean(row.has_authorisation),
+    invoiceNumber: row.invoice_number === null || row.invoice_number === undefined ? null : Number(row.invoice_number),
+    invoiceDate: row.invoice_date ? String(row.invoice_date).slice(0, 10) : "",
     discountNote: String(row.discount_note || ""),
     discountBy: String(row.discount_by || ""),
     discountAt: row.discount_at ? new Date(String(row.discount_at)).toISOString() : "",
@@ -1249,7 +1287,8 @@ export async function listBookings() {
             days, daily_rate, hire_total, insurance_total, delivery_fee, total_due,
             ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
             source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
-            overlap_approved, overlap_note, overlap_by,
+            overlap_approved, overlap_note, overlap_by, insurer, invoice_number, invoice_date::text,
+            EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation,
             EXISTS (SELECT 1 FROM booking_documents d WHERE d.booking_id = bookings.id) AS has_documents,
             COALESCE((SELECT d.drivers->0->>'fromFile' = 'true' FROM booking_documents d WHERE d.booking_id = bookings.id), false)
               AS licence_on_file
@@ -1357,6 +1396,8 @@ async function decideQuote(db: Pool, id: string, staffNote: string, nextStatus: 
 }
 
 export type BookingEdit = {
+  // Insurance company booking: the details, or null to make it an ordinary booking. Missing: unchanged.
+  insurer?: unknown;
   modelId: string;
   pickup: string;
   returnOn: string;
@@ -1469,6 +1510,13 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
   const email = text(raw.email, 160);
   const oohNote = text(raw.oohNote, 500);
   const mpesaCode = normaliseMpesa(text(raw.mpesaCode, 40));
+  // Insurance company booking (null = an ordinary booking; missing = unchanged).
+  let insurerEdit: InsurerDetails | null = null;
+  if (raw.insurer !== undefined && raw.insurer !== null) {
+    const cleaned = cleanInsurer(raw.insurer);
+    if ("error" in cleaned) throw staffError(cleaned.error, 400);
+    insurerEdit = cleaned.insurer;
+  }
   const note = text(raw.staffNote, 400);
 
   if (dayNumber(pickup) === null || dayNumber(returnOn) === null) throw staffError("Choose valid dates.", 400);
@@ -1720,6 +1768,9 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
         priceSetBy,
       ],
     );
+    if (raw.insurer !== undefined) {
+      await client.query(`UPDATE bookings SET insurer = $2::jsonb WHERE id = $1`, [id, insurerEdit ? JSON.stringify(insurerEdit) : null]);
+    }
     await client.query("COMMIT");
     return { ok: true, total };
   } catch (error) {
@@ -3150,4 +3201,128 @@ export function publicError(error: unknown) {
     return "The booking desk could not be reached. Please call or WhatsApp us.";
   }
   return error instanceof Error ? error.message : "Something went wrong.";
+}
+
+// ---- Invoices (Customer log, Homer 8 Dec 2026) ----
+// Invoice numbers count up from a starting number set on the desk by Homer or James (to follow the company's own
+// invoice numbers). A booking gets its number the first time its invoice is downloaded, and keeps it.
+
+export async function invoiceSettings() {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const found = await db.query(`SELECT value, updated_by, updated_at FROM hire_settings WHERE key = 'next_invoice_number'`);
+  const last = await db.query<{ n: number | null }>(`SELECT MAX(invoice_number) AS n FROM bookings`);
+  const row = found.rows[0];
+  return {
+    next: row ? Number(row.value) : null,
+    setBy: row ? String(row.updated_by) : "",
+    setAt: row ? new Date(row.updated_at).toISOString() : "",
+    lastIssued: last.rows[0]?.n === null || last.rows[0]?.n === undefined ? null : Number(last.rows[0].n),
+  };
+}
+
+export async function setNextInvoiceNumber(value: unknown, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const text = String(value ?? "").replace(/[,\s#]/g, "").replace(/^INV-?/i, "");
+  if (!/^\d{1,9}$/.test(text) || Number(text) < 1) throw staffError("Enter the next invoice number as a whole number, for example 23151.", 400);
+  const next = Number(text);
+  const last = await db.query<{ n: number | null }>(`SELECT MAX(invoice_number) AS n FROM bookings`);
+  const max = last.rows[0]?.n === null || last.rows[0]?.n === undefined ? 0 : Number(last.rows[0].n);
+  if (next <= max) throw staffError("Invoice #" + max + " has already been given out. The next number must be higher.", 400);
+  await db.query(
+    `INSERT INTO hire_settings (key, value, updated_by, updated_at) VALUES ('next_invoice_number', $1, $2, now())
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+    [String(next), by],
+  );
+  return invoiceSettings();
+}
+
+// Gives a booking its invoice number (if it has none yet) and returns the booking for the invoice PDF.
+export async function issueInvoice(bookingId: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That booking was not found.", 404);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const found = await client.query(`SELECT status, invoice_number FROM bookings WHERE id = $1 FOR UPDATE`, [bookingId]);
+    const row = found.rows[0];
+    if (!row) throw staffError("That booking was not found.", 404);
+    if (row.status !== "pending" && row.status !== "confirmed") {
+      throw staffError("Invoices are for held or paid bookings. Hold the vehicle first.", 400);
+    }
+    if (row.invoice_number === null) {
+      const counter = await client.query(`SELECT value FROM hire_settings WHERE key = 'next_invoice_number' FOR UPDATE`);
+      if (!counter.rows[0]) {
+        throw staffError("Set the starting invoice number first (Customer log → Invoice numbers).", 400);
+      }
+      const number = Number(counter.rows[0].value);
+      const taken = await client.query(`SELECT 1 FROM bookings WHERE invoice_number = $1`, [number]);
+      if (taken.rows.length) throw staffError("Invoice #" + number + " is already used. Set a higher starting number.", 409);
+      await client.query(`UPDATE bookings SET invoice_number = $2, invoice_date = $3::date WHERE id = $1`, [bookingId, number, todayNairobi()]);
+      await client.query(`UPDATE hire_settings SET value = $1 WHERE key = 'next_invoice_number'`, [String(number + 1)]);
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+  const booking = (await listBookingById(bookingId))!;
+  const vehicle = booking.vehicleId ? vehicleById(booking.vehicleId) : null;
+  return { booking, vehicleMake: vehicle?.make || booking.model };
+}
+
+async function listBookingById(id: string): Promise<StaffBooking | null> {
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const result = await db.query(
+    `SELECT id, reference, vehicle_id, model_name, customer_name, email, phone,
+            pickup_on::text, return_on::text, pickup_time, return_time, pickup_location,
+            delivery_mode, delivery_summary, delivery_detail, delivery_manual,
+            days, daily_rate, hire_total, insurance_total, delivery_fee, total_due,
+            ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
+            source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
+            overlap_approved, overlap_note, overlap_by, insurer, invoice_number, invoice_date::text,
+            EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation
+     FROM bookings WHERE id = $1`,
+    [id],
+  );
+  return result.rows[0] ? mapStaff(result.rows[0]) : null;
+}
+
+// The insurance company's authorisation file (PDF or photo), at most 4 MB.
+export const AUTHORISATION_TYPES = ["application/pdf", "image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"];
+
+export async function saveInsurerAuthorisation(bookingId: string, file: { bytes: Buffer; mime: string; name: string }, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!AUTHORISATION_TYPES.includes(file.mime)) throw staffError("Attach a PDF or a photo (JPG, PNG, WebP or HEIC).", 400);
+  if (!file.bytes.length || file.bytes.length > 4 * 1024 * 1024) throw staffError("The file must be smaller than 4 MB.", 400);
+  const found = await db.query(`SELECT insurer FROM bookings WHERE id = $1`, [bookingId]);
+  if (!found.rows[0]) throw staffError("That booking was not found.", 404);
+  if (!found.rows[0].insurer) throw staffError("Tick Insurance company booking first, in Edit.", 400);
+  await db.query(
+    `INSERT INTO insurer_authorisations (booking_id, file, mime, file_name, uploaded_by) VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (booking_id) DO UPDATE SET file = EXCLUDED.file, mime = EXCLUDED.mime, file_name = EXCLUDED.file_name,
+       uploaded_by = EXCLUDED.uploaded_by, uploaded_at = now()`,
+    [bookingId, file.bytes, file.mime, file.name.slice(0, 120), by],
+  );
+  return { ok: true };
+}
+
+export async function readInsurerAuthorisation(bookingId: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That file was not found.", 404);
+  const found = await db.query(`SELECT file, mime, file_name FROM insurer_authorisations WHERE booking_id = $1`, [bookingId]);
+  if (!found.rows[0]) throw staffError("That file was not found.", 404);
+  return { bytes: found.rows[0].file as Buffer, mime: String(found.rows[0].mime), name: String(found.rows[0].file_name || "authorisation") };
 }

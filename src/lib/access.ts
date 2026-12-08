@@ -30,3 +30,11 @@ export const FLEET_USERS = ["homer.johnstone", "james.boyd.moss"];
 export function canManageFleet(username: string | null | undefined) {
   return Boolean(username) && FLEET_USERS.includes(String(username).trim().toLowerCase());
 }
+
+// Setting the starting invoice number (Customer log): only Homer and James (Dec 2026). Any desk user can download
+// invoices. Checked on the server.
+export const INVOICE_NUMBER_USERS = ["homer.johnstone", "james.boyd.moss"];
+
+export function canSetInvoiceNumbers(username: string | null | undefined) {
+  return Boolean(username) && INVOICE_NUMBER_USERS.includes(String(username).trim().toLowerCase());
+}

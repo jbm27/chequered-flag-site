@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { addDays, balanceOf, dayNumber, exclusiveEnd, formatDay, ksh, todayNairobi, type PublicBookingResult, type StaffBooking, type VehicleCategory } from "../lib/hire";
+import { addDays, balanceOf, dayNumber, exclusiveEnd, formatDay, insurerAuthorised, ksh, todayNairobi, type PublicBookingResult, type StaffBooking, type VehicleCategory } from "../lib/hire";
 import DeskAddBooking from "./DeskAddBooking";
 import DeskEditBooking from "./DeskEditBooking";
 import DeskVehicleEdit from "./DeskVehicleEdit";
@@ -20,7 +20,7 @@ import { useCalendarScroll } from "./useCalendarScroll";
 import { bookingCodes, duplicateCodes, looksLikeMpesaCode, normaliseCode } from "../lib/payments";
 import DeskCustomers, { type LicenceOnFileRow } from "./DeskCustomers";
 import DeskPerformance from "./DeskPerformance";
-import { canManageDiscountCodes, canManageFleet, canSeePerformance, canUseCalendarLink } from "../lib/access";
+import { canManageDiscountCodes, canManageFleet, canSetInvoiceNumbers, canSeePerformance, canUseCalendarLink } from "../lib/access";
 import DeskDocuments from "./DeskDocuments";
 import WorkshopHistory from "./WorkshopHistory";
 import GateLog from "./GateLog";
@@ -1852,6 +1852,19 @@ export default function HireDesk() {
                       </span>
                     )}
                   </Row>
+                  {selected.insurer && (
+                    <Row label="Insurance company">
+                      <strong>{selected.insurer.company}</strong>
+                      {selected.insurer.claimRef ? " · claim " + selected.insurer.claimRef : ""}
+                      <span className={"block text-xs font-bold " + (insurerAuthorised(selected.insurer) ? "text-[#5f4400]" : "text-[#a50e0e]")}>
+                        {insurerAuthorised(selected.insurer)
+                          ? "Authorised by " + selected.insurer.authorisedBy + " (" + selected.insurer.company + "), " +
+                            (selected.amountPaid >= selected.total ? "paid" : "awaiting payment")
+                          : "Waiting for the company's authorisation"}
+                        {selected.invoiceNumber ? " · invoice #" + selected.invoiceNumber : ""}
+                      </span>
+                    </Row>
+                  )}
                   {selected.status !== "cancelled" && (
                     <Row label={(selected.discount || 0) > 0 ? "" : "Discount"}>
                       <DeskDiscount
@@ -2304,6 +2317,11 @@ export default function HireDesk() {
               onOpenBooking={pick}
               onLicenceRemoved={async (who) => {
                 setNotice("Licence on file removed for " + who + ".");
+                await loadBookings();
+              }}
+              canSetInvoiceNumbers={canSetInvoiceNumbers(signedIn)}
+              onChanged={async (message) => {
+                setNotice(message);
                 await loadBookings();
               }}
             />}

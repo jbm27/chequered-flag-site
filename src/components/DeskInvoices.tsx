@@ -363,3 +363,76 @@ export function InsuranceBookings({
     </ul>
   );
 }
+
+// Customer log → Find an invoice by its number, however long ago it was made (Homer, 8 Dec 2026).
+export function InvoiceSearch() {
+  const [value, setValue] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ asked: string; list: StaffBooking[] } | null>(null);
+  const [error, setError] = useState("");
+  async function find(e: React.FormEvent) {
+    e.preventDefault();
+    const asked = value.trim();
+    if (!asked) return;
+    setBusy(true);
+    setError("");
+    try {
+      const response = await fetch("/api/hire/staff/invoices?number=" + encodeURIComponent(asked), { cache: "no-store" });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || "The search did not work.");
+      setResult({ asked, list: body.invoices as StaffBooking[] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "The search did not work.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="mb-3.5 rounded-lg border border-[#e5e5e5] bg-white px-3.5 py-2.5 text-sm">
+      <form onSubmit={find} className="flex flex-wrap items-center gap-2">
+        <label htmlFor="invFind" className="font-bold">
+          Find an invoice
+        </label>
+        <input
+          id="invFind"
+          inputMode="numeric"
+          placeholder="Invoice number, e.g. 23151"
+          value={value}
+          onChange={(e) => {
+            setValue(e.target.value);
+            setResult(null);
+          }}
+          className="h-10 w-full max-w-[230px] rounded-lg border border-[#c8c8c8] bg-white px-3 text-sm"
+        />
+        <button type="submit" disabled={busy || !value.trim()} className={btn}>
+          {busy ? "Searching…" : "Search"}
+        </button>
+        {result && (
+          <button type="button" onClick={() => { setResult(null); setValue(""); }} className="text-[13px] underline">
+            Clear
+          </button>
+        )}
+      </form>
+      {error && <p className="mt-2 text-xs font-bold text-[#a50e0e]">{error}</p>}
+      {result && !result.list.length && <p className="mt-2 text-[#595959]">No invoice with the number {result.asked}.</p>}
+      {result?.list.map((b) => (
+        <div key={b.id} data-invoice-result className="mt-2 flex flex-wrap items-start justify-between gap-3 rounded-lg bg-[#f5f5f3] px-3 py-2.5">
+          <span>
+            <strong>Invoice #{b.invoiceNumber}</strong> · {shortDate(b.invoiceDate || "")}
+            <br />
+            <strong>{b.insurer?.company ? b.insurer.company + " (driver " + b.customerName + ")" : b.customerName}</strong>
+            {b.phone ? " · " + b.phone : ""}
+            {b.email ? " · " + b.email : ""}
+            <br />
+            <span className="text-xs text-[#595959]">
+              {b.plate ? b.plate + " · " : ""}
+              {b.reference} · {shortDate(b.pickup)} to {shortDate(b.returnOn)} · {ksh(b.total)} ·{" "}
+              {b.status === "confirmed" ? "paid" : b.status === "pending" ? "awaiting payment" : b.status === "cancelled" ? "closed" : b.status}
+            </span>
+          </span>
+          <InvoiceButton booking={b} onIssued={() => undefined} />
+        </div>
+      ))}
+    </div>
+  );
+}

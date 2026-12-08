@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { exclusiveEnd, ksh, type StaffBooking } from "../lib/hire";
-import { InsuranceBookings, InvoiceButton, InvoiceNumbers } from "./DeskInvoices";
+import { InsuranceBookings, InvoiceButton, InvoiceNumbers, InvoiceSearch } from "./DeskInvoices";
 
 // Customer log on the hire desk. Built from the bookings the desk already loads, so it needs no extra storage.
 // Customers are matched by mobile number (last 9 digits, so +254 7… and 07… match), or by email if there is no number.
@@ -255,7 +255,13 @@ export default function DeskCustomers({
   const needle = query.trim().toLowerCase();
   const shown = customers
     .filter((c) => (tab === "regular" ? c.regular : tab === "top" ? c.top : true))
-    .filter((c) => !needle || [c.name, c.phone, c.email].join(" ").toLowerCase().includes(needle))
+    // Also matches a customer's invoice numbers ("23151", "#23151" or "INV-23151").
+    .filter((c) => {
+      if (!needle) return true;
+      if ([c.name, c.phone, c.email].join(" ").toLowerCase().includes(needle)) return true;
+      const digits = needle.replace(/^(inv)?[\s#-]*/, "");
+      return /^\d+$/.test(digits) && c.bookings.some((b) => String(b.invoiceNumber || "") === digits);
+    })
     .sort((a, b) => {
       if (sort === "hires") return b.hires.length - a.hires.length || b.paid - a.paid;
       if (sort === "paid") return b.paid - a.paid || b.hires.length - a.hires.length;
@@ -295,6 +301,7 @@ export default function DeskCustomers({
               "+."}
       </p>
       <InvoiceNumbers canSet={canSetInvoiceNumbers} refresh={bookings.map((b) => b.invoiceNumber || "").join(",")} />
+      <InvoiceSearch />
       {tab === "insurance" ? (
         <InsuranceBookings bookings={bookings} today={today} onOpenBooking={onOpenBooking} onChanged={onChanged} />
       ) : (
@@ -303,7 +310,7 @@ export default function DeskCustomers({
         <input
           type="text"
           aria-label="Search customers by name, phone or email"
-          placeholder="Search name, phone or email"
+          placeholder="Search name, phone, email or invoice #"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           className="h-10 w-full max-w-[320px] rounded-lg border border-[#c8c8c8] bg-white px-3 text-sm text-[#171717]"

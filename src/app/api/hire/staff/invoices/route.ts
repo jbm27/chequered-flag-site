@@ -5,6 +5,7 @@ import {
   databaseConfigured,
   httpStatus,
   invoiceSettings,
+  findInvoice,
   invoicesForVehicle,
   issueInvoice,
   publicError,
@@ -34,6 +35,11 @@ export async function GET(request: Request) {
   if (!databaseConfigured()) return NextResponse.json({ error: "Bookings are not connected yet." }, { status: 503 });
   try {
     await requireStaff();
+    // ?number=<n>: the booking with that invoice number (Customer log → Find an invoice).
+    const number = new URL(request.url).searchParams.get("number");
+    if (number !== null) {
+      return NextResponse.json({ invoices: await findInvoice(number.slice(0, 20)) }, { headers: { "Cache-Control": "no-store" } });
+    }
     // ?vehicle=<id>: every invoice made for that vehicle (Vehicle records → Invoices).
     const vehicle = new URL(request.url).searchParams.get("vehicle");
     if (vehicle !== null) {

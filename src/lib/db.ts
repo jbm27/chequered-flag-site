@@ -3430,8 +3430,8 @@ async function recordInvoiceRevision(client: PoolClient, id: string, before: Inv
   );
 }
 
-// Every invoice made for one vehicle, newest first (Vehicle records → Invoices folder).
-export async function invoicesForVehicle(vehicleId: string): Promise<StaffBooking[]> {
+// Bookings with an invoice number, for the invoice folder and the invoice search (any age).
+async function invoicedBookings(where: string, params: unknown[]): Promise<StaffBooking[]> {
   await ensureReady();
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
@@ -3445,12 +3445,24 @@ export async function invoicesForVehicle(vehicleId: string): Promise<StaffBookin
             overlap_approved, overlap_note, overlap_by, insurer, invoice_number, invoice_date::text,
             invoice_version, invoice_revised_on::text, ${INVOICE_REVISIONS_SQL},
             EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation
-     FROM bookings WHERE vehicle_id = $1 AND invoice_number IS NOT NULL
+     FROM bookings WHERE invoice_number IS NOT NULL AND ${where}
      ORDER BY invoice_date DESC NULLS LAST, invoice_number DESC
      LIMIT 500`,
-    [vehicleId],
+    params,
   );
   return result.rows.map((row) => mapStaff(row));
+}
+
+// Every invoice made for one vehicle, newest first (Vehicle records → Invoices folder).
+export function invoicesForVehicle(vehicleId: string) {
+  return invoicedBookings("vehicle_id = $1", [vehicleId]);
+}
+
+// Customer log → Find an invoice: the booking with that invoice number, however old.
+export async function findInvoice(raw: unknown) {
+  const number = Number(String(raw ?? "").replace(/^\s*(inv)?[\s#-]*/i, "").trim());
+  if (!Number.isInteger(number) || number < 1 || number > 2_000_000_000) return [];
+  return invoicedBookings("invoice_number = $1", [number]);
 }
 
 async function listBookingById(id: string): Promise<StaffBooking | null> {

@@ -5,7 +5,7 @@
 import { assemblePdf, escape, widthOf, wrap } from "./bookingPdf";
 import { COMPANY, CONTACT, PAYMENT } from "./contact";
 import type { DocImage } from "./documents";
-import { insurerAuthorised, invoiceDueDate, ksh, type StaffBooking } from "./hire";
+import { insurerAuthorised, invoiceDueDate, ksh, todayNairobi, type StaffBooking } from "./hire";
 
 const PAGE_W = 595.28;
 const PAGE_H = 841.89;
@@ -46,7 +46,7 @@ function dayMonth(iso: string) {
   return new Date(iso + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
 }
 
-// What goes on the invoice for a booking (it must already have its invoice number).
+// What goes on the invoice for a booking (a DRAFT if it has no invoice number yet).
 export function invoiceFromBooking(booking: StaffBooking, make: string, logo?: DocImage | null): InvoiceData {
   const lines: InvoiceLine[] = [];
   const days = Math.max(1, booking.days);
@@ -104,18 +104,21 @@ export function invoiceFromBooking(booking: StaffBooking, make: string, logo?: D
     vehicle.push("Authorised by " + ins.authorisedBy + " on " + dmy(ins.authorisedOn) + (detail ? " (" + detail + ")" : ""));
   }
 
+  // No number yet (the starting number isn't set, or the booking isn't held): a DRAFT dated today, to look at.
   const number = booking.invoiceNumber || 0;
-  const due = invoiceDueDate(booking);
+  const invoiceDate = booking.invoiceDate || todayNairobi();
+  const due = invoiceDueDate({ insurer: booking.insurer, invoiceDate });
+  const quote = number ? "Please quote invoice #" + number + " when you pay." : "Draft: the invoice number is added when it is issued.";
   const terms =
     balance === 0
       ? ["Paid in full. Thank you."]
       : ins
-        ? ["Payment within " + (ins.paymentDays || 30) + " days of the invoice date, by " + dmy(due) + ".", "Please quote invoice #" + number + " when you pay."]
-        : ["Full payment before collection.", "Please quote invoice #" + number + " when you pay."];
+        ? ["Payment within " + (ins.paymentDays || 30) + " days of the invoice date, by " + dmy(due) + ".", quote]
+        : ["Full payment before collection.", quote];
 
   return {
     number,
-    date: dmy(booking.invoiceDate || ""),
+    date: dmy(invoiceDate),
     preparedFor,
     vehicle,
     lines,
@@ -186,7 +189,11 @@ export function buildInvoicePdf(data: InvoiceData): Uint8Array {
   );
   yr -= 10;
   box(colX, yr, right - colX, 56);
-  textAt("INVOICE #" + data.number, colX + 10, yr - 24, 16, true);
+  textAt(data.number ? "INVOICE #" + data.number : "INVOICE - DRAFT", colX + 10, yr - 24, 16, true);
+  if (!data.number) {
+    // Large grey DRAFT across the page.
+    ops += "q 0.88 g BT /F2 110 Tf 0.819 0.574 -0.574 0.819 130 250 Tm (DRAFT) Tj ET Q\n";
+  }
   textAt("Invoice Date: " + data.date, colX + 10, yr - 42, 9);
   const revised = (data.version || 1) > 1;
   if (revised) {
@@ -276,6 +283,6 @@ export function buildInvoicePdf(data: InvoiceData): Uint8Array {
   return assemblePdf([ops], images);
 }
 
-export function invoiceFileName(number: number) {
-  return "INV-" + number + ".pdf";
+export function invoiceFileName(number: number, reference = "") {
+  return number ? "INV-" + number + ".pdf" : "INV-DRAFT" + (reference ? "-" + reference : "") + ".pdf";
 }

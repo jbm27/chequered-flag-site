@@ -1108,6 +1108,8 @@ export async function createBooking(
     }
     if (!inserted) throw new Error("Could not save the booking. Please try again.");
     if (insurer) await client.query(`UPDATE bookings SET insurer = $2::jsonb WHERE id = $1`, [bookingId, JSON.stringify(insurer)]);
+    // Website and back-end bookings get the next invoice number as soon as the vehicle is held or paid.
+    await assignInvoiceNumber(client, bookingId);
     if (opts?.documents) {
       await client.query(
         `INSERT INTO booking_documents (booking_id, drivers, signature, agreement_version, schedule)
@@ -1410,6 +1412,7 @@ async function decideQuote(db: Pool, id: string, staffNote: string, nextStatus: 
       [id, nextStatus, vehicleId, fee, total, staffNote],
     );
     if (saved.rowCount !== 1) throw staffError("That booking has already been updated.", 409);
+    await assignInvoiceNumber(client, id);
     await client.query("COMMIT");
     return { ok: true };
   } catch (error) {
@@ -3274,6 +3277,27 @@ export async function setNextInvoiceNumber(value: unknown, by: string) {
 }
 
 // Gives a booking its invoice number (if it has none yet) and returns the booking for the invoice PDF.
+// Gives a held or paid booking the next invoice number (inside the caller's transaction). Does nothing until the
+// starting number is set (Customer log → Invoice numbers), or if the booking already has a number. A number already
+// used (e.g. typed in by hand) is skipped. Returns the booking's number, or null.
+async function assignInvoiceNumber(client: PoolClient, bookingId: string): Promise<number | null> {
+  const counter = await client.query(`SELECT value FROM hire_settings WHERE key = 'next_invoice_number' FOR UPDATE`);
+  const found = await client.query(`SELECT status, invoice_number FROM bookings WHERE id = $1`, [bookingId]);
+  const row = found.rows[0];
+  if (!row) return null;
+  if (row.invoice_number !== null) return Number(row.invoice_number);
+  if (!counter.rows[0] || (row.status !== "pending" && row.status !== "confirmed")) return null;
+  let number = Number(counter.rows[0].value);
+  for (let i = 0; i < 1000; i += 1) {
+    const taken = await client.query(`SELECT 1 FROM bookings WHERE invoice_number = $1`, [number]);
+    if (!taken.rows.length) break;
+    number += 1;
+  }
+  await client.query(`UPDATE bookings SET invoice_number = $2, invoice_date = $3::date WHERE id = $1`, [bookingId, number, todayNairobi()]);
+  await client.query(`UPDATE hire_settings SET value = $1 WHERE key = 'next_invoice_number'`, [String(number + 1)]);
+  return number;
+}
+
 export async function issueInvoice(bookingId: string) {
   await ensureReady();
   const db = pool();
@@ -3285,21 +3309,9 @@ export async function issueInvoice(bookingId: string) {
     const found = await client.query(`SELECT status, invoice_number FROM bookings WHERE id = $1 FOR UPDATE`, [bookingId]);
     const row = found.rows[0];
     if (!row) throw staffError("That booking was not found.", 404);
-    // A new invoice only for a held or paid booking; one already made can always be downloaded again.
-    if (row.invoice_number === null && row.status !== "pending" && row.status !== "confirmed") {
-      throw staffError("Invoices are for held or paid bookings. Hold the vehicle first.", 400);
-    }
-    if (row.invoice_number === null) {
-      const counter = await client.query(`SELECT value FROM hire_settings WHERE key = 'next_invoice_number' FOR UPDATE`);
-      if (!counter.rows[0]) {
-        throw staffError("Set the starting invoice number first (Customer log → Invoice numbers).", 400);
-      }
-      const number = Number(counter.rows[0].value);
-      const taken = await client.query(`SELECT 1 FROM bookings WHERE invoice_number = $1`, [number]);
-      if (taken.rows.length) throw staffError("Invoice #" + number + " is already used. Set a higher starting number.", 409);
-      await client.query(`UPDATE bookings SET invoice_number = $2, invoice_date = $3::date WHERE id = $1`, [bookingId, number, todayNairobi()]);
-      await client.query(`UPDATE hire_settings SET value = $1 WHERE key = 'next_invoice_number'`, [String(number + 1)]);
-    }
+    // Only a held or paid booking gets a number. Without one (no starting number set yet, or a quote or closed
+    // booking) the invoice downloads as a DRAFT so it can be looked at.
+    if (row.invoice_number === null) await assignInvoiceNumber(client, bookingId);
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);

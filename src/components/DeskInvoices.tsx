@@ -13,8 +13,7 @@ const btn = "inline-flex min-h-[34px] cursor-pointer items-center whitespace-now
 export function InvoiceButton({ booking, onIssued }: { booking: StaffBooking; onIssued: (message: string) => void | Promise<void> }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  // A new invoice for a held or paid hire; one already made can always be downloaded again.
-  if (!booking.invoiceNumber && booking.status !== "pending" && booking.status !== "confirmed") return null;
+  // Any hire can be downloaded: with its number, or as a DRAFT until it has one.
   return (
     <span className="inline-grid justify-items-end gap-1">
       <button
@@ -33,8 +32,8 @@ export function InvoiceButton({ booking, onIssued }: { booking: StaffBooking; on
             if (!response.ok) throw new Error(body.error || "The invoice could not be made.");
             const issued = body.booking as StaffBooking;
             const logo = await loadPdfLogo();
-            downloadPdf(buildInvoicePdf(invoiceFromBooking(issued, body.vehicleMake, logo)), invoiceFileName(issued.invoiceNumber || 0));
-            if (!booking.invoiceNumber) await onIssued("Invoice #" + issued.invoiceNumber + " made for " + issued.reference + ".");
+            downloadPdf(buildInvoicePdf(invoiceFromBooking(issued, body.vehicleMake, logo)), invoiceFileName(issued.invoiceNumber || 0, issued.reference));
+            if (!booking.invoiceNumber && issued.invoiceNumber) await onIssued("Invoice #" + issued.invoiceNumber + " made for " + issued.reference + ".");
           } catch (err) {
             setError(err instanceof Error ? err.message : "The invoice could not be made.");
           } finally {
@@ -183,8 +182,9 @@ export function InvoiceNumbers({ canSet, refresh }: { canSet: boolean; refresh: 
           {!settings
             ? "…"
             : settings.next
-              ? "the next invoice will be #" + settings.next + (settings.lastIssued ? " (last given #" + settings.lastIssued + ")" : "")
-              : "not set yet. Invoices can be downloaded once the starting number is set."}
+              ? "the next invoice will be #" + settings.next + (settings.lastIssued ? " (last given #" + settings.lastIssued + ")" : "") +
+                ". Every website and back-end booking gets the next number when its vehicle is held."
+              : "not set yet. Invoices download as a DRAFT (no number) until the starting number is set."}
         </span>
         {canSet && !editing && (
           <button type="button" onClick={() => { setEditing(true); setValue(settings?.next ? String(settings.next) : ""); }} className={btn}>

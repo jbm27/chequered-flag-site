@@ -333,6 +333,8 @@ export default function DeskCustomers({
           {shown.map((c) => {
             const isOpen = !!openKeys[c.key];
             const avgDays = Math.round((c.totalDays / c.hires.length) * 10) / 10;
+            // The latest hire (by pick-up date): its plate and invoice show on the row.
+            const latest = [...c.bookings].sort((x, y) => y.pickup.localeCompare(x.pickup))[0];
             const emails = new Set(c.bookings.map((b) => b.email.toLowerCase()).filter(Boolean));
             const licence =
               licences.find((l) => emails.has(l.email)) ||
@@ -340,10 +342,35 @@ export default function DeskCustomers({
               null;
             return (
               <li key={c.key} className="min-w-0 rounded-[10px] border border-[#e5e5e5] bg-[#fafaf8]">
-                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <strong className="text-[16px]">{c.name}</strong>
+                {/* Simple row (Homer, 8 Dec 2026): name, contact, number plate and the invoice for the latest hire.
+                    Everything else is under "Details". */}
+                <div className="grid items-center gap-x-4 gap-y-1.5 px-4 py-3 sm:[grid-template-columns:minmax(150px,1.2fr)_minmax(160px,1.4fr)_minmax(90px,0.7fr)_auto_auto]">
+                  <strong className="min-w-0 text-[16px]" data-cust-name>
+                    {c.name}
+                  </strong>
+                  <span className="min-w-0 break-words text-[13px] text-[#3c3c3c]">
+                    <a href={"tel:" + c.phone.replace(/\s/g, "")} className="underline">
+                      {c.phone}
+                    </a>
+                    {c.email ? <span className="block text-[#595959]">{c.email}</span> : null}
+                  </span>
+                  <span className="text-sm font-bold" data-cust-plate>
+                    {latest?.plate || <span className="font-normal text-[#595959]">No plate yet</span>}
+                  </span>
+                  <span>{latest && <InvoiceButton booking={latest} onIssued={onChanged} />}</span>
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    onClick={() => setOpenKeys((cur) => ({ ...cur, [c.key]: !cur[c.key] }))}
+                    className="inline-flex min-h-[34px] w-fit flex-none cursor-pointer items-center rounded-full border border-[#dadce0] bg-white px-3 text-[13px] font-bold"
+                  >
+                    {isOpen ? "Hide details ▲" : "Details ▼"}
+                  </button>
+                </div>
+
+                {isOpen && (
+                  <div className="border-t border-[#e5e5e5] px-4 pb-4 pt-3">
+                    <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
                       {c.regular && <Badge kind="regular" />}
                       {c.top && <Badge kind="top" />}
                       {c.onHire && <Badge kind="now" />}
@@ -352,34 +379,10 @@ export default function DeskCustomers({
                           Licence on file
                         </span>
                       )}
-                    </div>
-                    <div className="mt-0.5 text-[13px] text-[#595959]">
-                      <a href={"tel:" + c.phone.replace(/\s/g, "")} className="underline">
-                        {c.phone}
-                      </a>
-                      {c.email ? " · " + c.email : ""}
-                    </div>
-                    <div className="mt-1 text-sm">
-                      <strong>{plural(c.hires.length, "hire")}</strong> · {plural(c.totalDays, "day")} in total ·{" "}
-                      <strong>{ksh(c.paid)}</strong> paid
-                      <span className="text-[#595959]">
-                        {" · "}
-                        {c.last ? "last hired " + nice(c.last) : "first hire " + nice(c.next)}
+                      <span>
+                        <strong>{plural(c.hires.length, "hire")}</strong> · {plural(c.totalDays, "day")} in total · <strong>{ksh(c.paid)}</strong> paid
                       </span>
                     </div>
-                  </div>
-                  <button
-                    type="button"
-                    aria-expanded={isOpen}
-                    onClick={() => setOpenKeys((cur) => ({ ...cur, [c.key]: !cur[c.key] }))}
-                    className="inline-flex min-h-[40px] flex-none cursor-pointer items-center rounded-full border border-[#dadce0] bg-white px-4 text-[13px] font-bold"
-                  >
-                    {isOpen ? "Hide details ▲" : "Show details ▼"}
-                  </button>
-                </div>
-
-                {isOpen && (
-                  <div className="border-t border-[#e5e5e5] px-4 pb-4 pt-3">
                     <div className="grid gap-2 [grid-template-columns:repeat(auto-fit,minmax(132px,1fr))]">
                       <Fact label="Customer since" value={nice(c.first)} />
                       <Fact label="Last hire" value={c.last ? nice(c.last) : "Not started yet"} />

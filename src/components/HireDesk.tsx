@@ -281,6 +281,8 @@ export default function HireDesk() {
   const [hideIdle, setHideIdle] = useState(true);
   const [calQuery, setCalQuery] = useState("");
   const [tableFilter, setTableFilter] = useState<(typeof TABLE_FILTERS)[number]["id"]>("pending");
+  // Where the booking was made (Homer, 8 Dec 2026): on the website, or added on the back end (the desk).
+  const [tableSource, setTableSource] = useState<"all" | "website" | "desk">("all");
   const [tableQuery, setTableQuery] = useState("");
   const [payQuery, setPayQuery] = useState("");
   const [scheduleQuery, setScheduleQuery] = useState("");
@@ -761,6 +763,7 @@ export default function HireDesk() {
   };
   const tableRows = bookings
     .filter((b) => tableFilter === "all" || b.status === tableFilter)
+    .filter((b) => tableSource === "all" || (b.source === "desk" ? "desk" : "website") === tableSource)
     .filter((b) => matches(tableQuery, [b.customerName, b.reference, b.model, b.plate, b.phone, chipFor(b, today).label]))
     .sort((a, b) => a.pickup.localeCompare(b.pickup));
 
@@ -2089,7 +2092,7 @@ export default function HireDesk() {
           </div>
           {open.table && (
             <>
-              <div className="mb-3.5">
+              <div className="mb-3.5 flex flex-wrap items-center gap-3">
                 <input
                   type="text"
                   aria-label="Search customer, vehicle or status"
@@ -2098,6 +2101,19 @@ export default function HireDesk() {
                   placeholder="Search customer, vehicle or status"
                   className={search}
                 />
+                <label className="flex items-center gap-2 text-sm font-semibold">
+                  Booked through
+                  <select
+                    id="tableSource"
+                    value={tableSource}
+                    onChange={(e) => setTableSource(e.target.value as "all" | "website" | "desk")}
+                    className="min-h-[40px] rounded-lg border border-[#dadce0] bg-white px-3 text-sm"
+                  >
+                    <option value="all">Website and back end</option>
+                    <option value="website">Website only</option>
+                    <option value="desk">Back end only</option>
+                  </select>
+                </label>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[860px] border-collapse text-left text-sm">
@@ -2122,6 +2138,7 @@ export default function HireDesk() {
                         <td className="px-2 py-2.5">
                           {booking.customerName}
                           <span className="block text-xs text-[#595959]">{booking.phone || "No phone"}</span>
+                          <SourceTag source={booking.source} />
                         </td>
                         <td className="px-2 py-2.5">
                           {short(booking.pickup)}, {booking.pickTime}
@@ -2823,5 +2840,20 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
       <span className="text-[#595959]">{label}</span>
       <span className="min-w-0">{children}</span>
     </div>
+  );
+}
+
+// "Website" (blue) or "Back end" (grey): where the booking was made.
+function SourceTag({ source }: { source?: "website" | "desk" }) {
+  const desk = source === "desk";
+  return (
+    <span
+      className={
+        "mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] font-bold " +
+        (desk ? "bg-[#ecece8] text-[#3c3c3c]" : "bg-[#e3eefd] text-[#174ea6]")
+      }
+    >
+      {desk ? "Back end" : "Website"}
+    </span>
   );
 }

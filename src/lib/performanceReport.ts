@@ -5,6 +5,7 @@
 import { assemblePdf, escape, widthOf, wrap, type BookingPdfData } from "./bookingPdf";
 import { COMPANY, CONTACT } from "./contact";
 import { zip } from "./zip";
+import { CHART_COLORS, chartPng, chartXml, drawChart, drawingXml, type Chart, type Painter } from "./reportCharts";
 import {
   DAILY_REVENUE_TARGET,
   MONTH_NAMES,
@@ -23,7 +24,7 @@ type Cell = string | Num | null;
 // compact: a wide day-by-day grid (small print, narrow day columns).
 type Table = { columns: string[]; rows: Cell[][]; totals?: Cell[][]; compact?: boolean };
 type Section = { heading: string; note?: string; table: Table };
-type Block = { name: string; heading: string; subtitle: string; sections: Section[]; wide?: boolean };
+type Block = { name: string; heading: string; subtitle: string; sections: Section[]; wide?: boolean; charts?: Chart[] };
 export type Report = { title: string; subtitle: string; sample: boolean; generated: string; blocks: Block[] };
 
 const ksh = (n: number): Num => ({ n: Math.round(n), f: "ksh" });
@@ -132,6 +133,37 @@ function monthBlock(data: YearData, s: MonthStats, workshop?: WorkshopDays): Blo
     ],
   };
 
+  const dayTarget = (DAILY_REVENUE_TARGET.saloon * s.counts.saloon + DAILY_REVENUE_TARGET.suv * s.counts.suv) * UTILISATION_TARGET;
+  const toDate = <T,>(f: (i: number) => T) => dayCols.map((_, i) => (i < s.reportDays ? f(i) : null));
+  const charts: Chart[] = [
+    {
+      title: "Cars out each day",
+      categories: dayCols,
+      bars: [{ name: "Cars out", values: toDate((i) => perDayOut[i]), color: CHART_COLORS.first }],
+      target: { name: "Target (" + Math.round(UTILISATION_TARGET * 100) + "% of the fleet)", values: toDate(() => Math.round(fleet * UTILISATION_TARGET * 10) / 10) },
+      fmt: "int",
+    },
+    {
+      title: "Income each day, net of VAT",
+      categories: dayCols,
+      bars: [{ name: "Income", values: toDate((i) => Math.round(s.perDay[i].income)), color: CHART_COLORS.first }],
+      target: { name: "Daily target", values: toDate(() => Math.round(dayTarget)) },
+      fmt: "ksh",
+    },
+    {
+      title: "Days out by vehicle",
+      categories: ordered.map(({ v }) => v.plate),
+      bars: [
+        { name: "Saloons", values: usageRows.map((row, i) => (group(ordered[i].v.category) === "saloon" ? (row[s.dim + 2] as Num).n : null)), color: CHART_COLORS.first },
+        { name: "SUV & 4x4", values: usageRows.map((row, i) => (group(ordered[i].v.category) === "suv" ? (row[s.dim + 2] as Num).n : null)), color: CHART_COLORS.second },
+      ],
+      target: { name: "Target to date", values: ordered.map(() => Math.round(targetToDate * 10) / 10) },
+      fmt: "int",
+      wide: true,
+      overlap: true,
+    },
+  ];
+
   const workshopNote =
     !workshop
       ? " Workshop days were not included in this download."
@@ -145,6 +177,7 @@ function monthBlock(data: YearData, s: MonthStats, workshop?: WorkshopDays): Blo
       "Day of report: " + s.reportDays + " of " + s.dim + " · " + fleet + " vehicles · utilisation target " + Math.round(UTILISATION_TARGET * 100) + "%" +
       " (" + (Math.round(fleet * UTILISATION_TARGET * 10) / 10) + " vehicles out a day)",
     wide: true,
+    charts,
     sections: [
       {
         heading: "Car hire usage calendar",
@@ -180,10 +213,37 @@ export function buildReport(data: YearData, months: number[], sample: boolean, w
     const capacity = (k: "saloon" | "suv") => sum((s) => s.counts[k] * s.reportDays);
     const daysBy = (k: "saloon" | "suv") =>
       sum((s) => s.perVehicle.filter((row) => group(row.v.category) === k).reduce((acc, row) => acc + row.days, 0));
+    const monthNames = stats.map((s) => MONTHS[s.month]);
     blocks.unshift({
       name: "Summary",
       heading: "Summary",
       subtitle: stats.map((s) => MONTHS[s.month]).join(", ") + " " + data.year,
+      charts: [
+        {
+          title: "Car hire income by month, net of VAT",
+          categories: monthNames,
+          bars: [{ name: "Income", values: stats.map((s) => Math.round(s.income)), color: CHART_COLORS.first }],
+          target: { name: "Target", values: stats.map((s) => Math.round(s.targetIncome)) },
+          fmt: "ksh",
+        },
+        {
+          title: "Days out by month",
+          categories: monthNames,
+          bars: [{ name: "Days out", values: stats.map((s) => s.hireDays), color: CHART_COLORS.first }],
+          fmt: "int",
+        },
+        {
+          title: "Vehicle utilisation by month",
+          categories: monthNames,
+          bars: [
+            { name: "Saloons", values: stats.map((s) => (Number.isFinite(s.util.saloon) ? s.util.saloon : null)), color: CHART_COLORS.first },
+            { name: "SUV & 4x4", values: stats.map((s) => (Number.isFinite(s.util.suv) ? s.util.suv : null)), color: CHART_COLORS.second },
+          ],
+          target: { name: "Target " + Math.round(UTILISATION_TARGET * 100) + "%", values: stats.map(() => UTILISATION_TARGET) },
+          fmt: "pct",
+          wide: true,
+        },
+      ],
       sections: [
         {
           heading: "Month by month",
@@ -288,7 +348,9 @@ const STYLES = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>`;
 
-function sheetXml(report: Report, block: Block) {
+type Anchor = { fromCol: number; fromRow: number; toCol: number; toRow: number };
+
+function sheetXml(report: Report, block: Block): { xml: string; anchors: Anchor[] } {
   const rows: string[] = [];
   const merges: string[] = [];
   let r = 0;
@@ -337,28 +399,72 @@ function sheetXml(report: Report, block: Block) {
   }
   put([{ v: NOTE, s: 10 }]);
   put([{ v: "The Chequered Flag Ltd · made " + report.generated + " · confidential", s: 10 }]);
+  // Charts below everything: two side by side, a wide one across the whole width.
+  const anchors: Anchor[] = [];
+  if (block.charts?.length) {
+    put([]);
+    put([{ v: "Charts", s: 1 }]);
+    const lastCol = block.wide ? 1 + dayCount + 3 : 8;
+    const half = Math.round(lastCol / 2);
+    let row = r + 1;
+    let side = 0;
+    for (const chart of block.charts) {
+      if (chart.wide && side === 1) {
+        row += 20;
+        side = 0;
+      }
+      if (chart.wide) {
+        anchors.push({ fromCol: 0, fromRow: row, toCol: lastCol, toRow: row + 20 });
+        row += 21;
+        continue;
+      }
+      anchors.push({ fromCol: side ? half : 0, fromRow: row, toCol: side ? lastCol : half, toRow: row + 20 });
+      if (side) row += 21;
+      side = side ? 0 : 1;
+    }
+  }
   const widths = block.wide
     ? [26, ...Array.from({ length: dayCount }, () => 8.5), 11, 11, 11]
     : [30, 18, 18, 18, 16, 16, 14, 14];
-  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>${
+  const xmlText = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>${
     block.wide ? '<sheetViews><sheetView workbookViewId="0"><pane xSplit="1" topLeftCell="B1" activePane="topRight" state="frozen"/></sheetView></sheetViews>' : ""
   }<cols>${widths
     .map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`)
     .join("")}</cols><sheetData>${rows.join("")}</sheetData>${
     merges.length ? `<mergeCells count="${merges.length}">${merges.join("")}</mergeCells>` : ""
-  }<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/><pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/></worksheet>`;
+  }<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/><pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/>${anchors.length ? '<drawing r:id="rId1"/>' : ""}</worksheet>`;
+  return { xml: xmlText, anchors };
 }
 
 export function reportXlsx(report: Report): Uint8Array {
-  const sheets = report.blocks.map((block, i) => ({ name: block.name.replace(/[\\/?*[\]:]/g, "").slice(0, 31), xml: sheetXml(report, block), id: i + 1 }));
+  let chartNo = 0;
+  const sheets = report.blocks.map((block, i) => {
+    const { xml: sheet, anchors } = sheetXml(report, block);
+    const charts = (block.charts || []).slice(0, anchors.length).map((chart) => ({ chart, n: ++chartNo }));
+    return { name: block.name.replace(/[\\/?*[\]:]/g, "").slice(0, 31), xml: sheet, id: i + 1, anchors, charts };
+  });
+  const drawn = sheets.filter((s) => s.charts.length);
+  const chartFiles = drawn.flatMap((s) => [
+    { name: "xl/worksheets/_rels/sheet" + s.id + ".xml.rels", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing${s.id}.xml"/></Relationships>` },
+    { name: "xl/drawings/drawing" + s.id + ".xml", text: drawingXml(s.anchors) },
+    { name: "xl/drawings/_rels/drawing" + s.id + ".xml.rels", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${s.charts
+      .map((c, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart${c.n}.xml"/>`)
+      .join("")}</Relationships>` },
+    ...s.charts.map((c) => ({ name: "xl/charts/chart" + c.n + ".xml", text: chartXml(c.chart) })),
+  ]);
+  const chartTypes =
+    drawn.map((s) => `<Override PartName="/xl/drawings/drawing${s.id}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>`).join("") +
+    drawn.flatMap((s) => s.charts).map((c) => `<Override PartName="/xl/charts/chart${c.n}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>`).join("");
   return zip([
     {
       name: "[Content_Types].xml",
       text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets
         .map((s) => `<Override PartName="/xl/worksheets/sheet${s.id}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`)
-        .join("")}</Types>`,
+        .join("")}${chartTypes}</Types>`,
     },
     {
       name: "_rels/.rels",
@@ -381,6 +487,7 @@ export function reportXlsx(report: Report): Uint8Array {
     },
     { name: "xl/styles.xml", text: STYLES },
     ...sheets.map((s) => ({ name: "xl/worksheets/sheet" + s.id + ".xml", text: s.xml })),
+    ...chartFiles,
   ]);
 }
 
@@ -443,8 +550,36 @@ function docTable(table: Table) {
   );
 }
 
+// A chart picture in Word (inline, so two half-width charts sit side by side).
+function docPicture(rid: string, id: number, wPt: number, hPt: number) {
+  const cx = Math.round(wPt * 12700);
+  const cy = Math.round(hPt * 12700);
+  return `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${id}" name="Chart ${id}"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${id}" name="chart${id}.png"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`;
+}
+
 export function reportDocx(report: Report): Uint8Array {
   const body: string[] = [];
+  const pictures: { name: string; bytes: Uint8Array; rid: string }[] = [];
+  const addCharts = (charts: Chart[]) => {
+    const pageW = 728; // the text width in points (landscape A4 less margins)
+    let row: string[] = [];
+    const flush = () => {
+      if (row.length) body.push(para(row.join(run(" ")), { after: 120 }));
+      row = [];
+    };
+    for (const chart of charts) {
+      const w = chart.wide ? pageW : pageW / 2 - 4;
+      const h = chart.wide ? 220 : 200;
+      const bytes = chartPng(chart, w, h);
+      if (!bytes) continue;
+      const n = pictures.length + 1;
+      pictures.push({ name: "media/chart" + n + ".png", bytes, rid: "rIdC" + n });
+      if (chart.wide) flush();
+      row.push(docPicture("rIdC" + n, n, w, h));
+      if (chart.wide || row.length === 2) flush();
+    }
+    flush();
+  };
   body.push(para(run("THE CHEQUERED FLAG LTD", { bold: true, size: 20, color: "595959" }), { after: 40 }));
   body.push(para(run(report.title + ": " + report.subtitle, { bold: true, size: 36 }), { after: 60 }));
   body.push(para(run("Made " + report.generated + " · confidential", { size: 18, color: "595959" }), { after: 120 }));
@@ -457,15 +592,19 @@ export function reportDocx(report: Report): Uint8Array {
       if (section.note) body.push(para(run(section.note, { italic: true, size: 17, color: "595959" }), { after: 80 }));
       body.push(docTable(section.table));
     }
+    if (block.charts?.length) {
+      body.push(para(run("Charts", { bold: true, size: 24 }), { before: 240, after: 80 }));
+      addCharts(block.charts);
+    }
   });
   body.push(para(run(NOTE, { italic: true, size: 16, color: "595959" }), { before: 240 }));
   const document = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body.join("")}<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="567" w:footer="567" w:gutter="0"/></w:sectPr></w:body></w:document>`;
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body>${body.join("")}<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="567" w:footer="567" w:gutter="0"/></w:sectPr></w:body></w:document>`;
   return zip([
     {
       name: "[Content_Types].xml",
       text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`,
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`,
     },
     {
       name: "_rels/.rels",
@@ -473,6 +612,14 @@ export function reportDocx(report: Report): Uint8Array {
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`,
     },
     { name: "word/document.xml", text: document },
+    {
+      name: "word/_rels/document.xml.rels",
+      text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${pictures
+        .map((p) => `<Relationship Id="${p.rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="${p.name}"/>`)
+        .join("")}</Relationships>`,
+    },
+    ...pictures.map((p) => ({ name: "word/" + p.name, bytes: p.bytes })),
   ]);
 }
 
@@ -611,6 +758,54 @@ export function reportPdf(report: Report, logo?: BookingPdfData["logo"]): Uint8A
     (t.totals || []).forEach((row) => draw(row, true));
   };
 
+  const rgb = (hex: string) =>
+    [1, 3, 5].map((i) => (parseInt(hex.slice(i, i + 2), 16) / 255).toFixed(3)).join(" ");
+  const painter: Painter = {
+    rect(x, yy, w, h, color) {
+      ops += rgb(color) + " rg " + x.toFixed(2) + " " + (PAGE_H - yy - h).toFixed(2) + " " + w.toFixed(2) + " " + h.toFixed(2) + " re f\n";
+    },
+    line(points, color, width, dash) {
+      ops += rgb(color) + " RG " + width + " w " + (dash ? "[3 2] 0 d " : "") +
+        points.map(([px, py], i) => px.toFixed(2) + " " + (PAGE_H - py).toFixed(2) + (i ? " l" : " m")).join(" ") + " S [] 0 d\n";
+    },
+    text(s, x, yy, size, o = {}) {
+      const font = "/" + (o.bold ? "F2" : "F1") + " " + size + " Tf ";
+      const col = rgb(o.color || CHART_COLORS.ink) + " rg ";
+      if (o.vertical) {
+        ops += col + "BT " + font + "0 -1 1 0 " + x.toFixed(2) + " " + (PAGE_H - yy).toFixed(2) + " Tm (" + escape(s) + ") Tj ET\n";
+        return;
+      }
+      const w = widthOf(s, size, Boolean(o.bold));
+      const left = o.align === "right" ? x - w : o.align === "center" ? x - w / 2 : x;
+      ops += col + "BT " + font + left.toFixed(2) + " " + (PAGE_H - yy).toFixed(2) + " Td (" + escape(s) + ") Tj ET\n";
+    },
+    measure: (s, size, bold) => widthOf(s, size, Boolean(bold)),
+  };
+  const charts = (list: Chart[]) => {
+    y -= 12;
+    if (y < M + 230) newPage();
+    para("Charts", 11, true);
+    y -= 6;
+    let side = 0;
+    for (const chart of list) {
+      const h = chart.wide ? 210 : 190;
+      if (chart.wide && side) {
+        y -= 190 + 14;
+        side = 0;
+      }
+      if (side === 0 && y - h < M + 30) newPage();
+      const w = chart.wide ? W : (W - 20) / 2;
+      const x = chart.wide || side === 0 ? M : M + w + 20;
+      drawChart(chart, painter, x, PAGE_H - y, w, h);
+      if (chart.wide) y -= h + 14;
+      else if (side) {
+        y -= h + 14;
+        side = 0;
+      } else side = 1;
+    }
+    if (side) y -= 190 + 14;
+  };
+
   report.blocks.forEach((block, index) => {
     if (index > 0) newPage();
     else y -= 8;
@@ -624,6 +819,7 @@ export function reportPdf(report: Report, logo?: BookingPdfData["logo"]): Uint8A
       y -= 2;
       table(section.table);
     }
+    if (block.charts?.length) charts(block.charts);
   });
   y -= 14;
   para(NOTE, 7.5, false, true);

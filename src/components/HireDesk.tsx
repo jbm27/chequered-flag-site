@@ -20,7 +20,7 @@ import { useCalendarScroll } from "./useCalendarScroll";
 import { bookingCodes, duplicateCodes, looksLikeMpesaCode, normaliseCode } from "../lib/payments";
 import DeskCustomers, { type LicenceOnFileRow } from "./DeskCustomers";
 import DeskPerformance from "./DeskPerformance";
-import { canManageDiscountCodes, canManageFleet, canSetInvoiceNumbers, canSeePerformance, canUseCalendarLink } from "../lib/access";
+import { canCorrectReport, canManageDiscountCodes, canManageFleet, canSetInvoiceNumbers, canSeePerformance, canUseCalendarLink } from "../lib/access";
 import DeskDocuments from "./DeskDocuments";
 import WorkshopHistory from "./WorkshopHistory";
 import { VehicleInvoices } from "./DeskInvoices";
@@ -2353,7 +2353,7 @@ export default function HireDesk() {
               Income, hire days and utilisation by month and by vehicle, against the 70% target. Only you and James can
               see this section.
             </p>
-            {open.performance && <DeskPerformance today={today} />}
+            {open.performance && <DeskPerformance today={today} canCorrect={canCorrectReport(signedIn)} />}
           </section>
         )}
 

@@ -2,7 +2,8 @@
 // Performance analysis (income, utilisation): only these desk usernames, as Homer asked (Nov 2026).
 // Checked on the server in /api/hire/staff/performance; the desk only hides the section for everyone else.
 // When James adds roles to staff logins, this list can move to a role instead.
-export const PERFORMANCE_USERS = ["homer.johnstone", "james.boyd.moss"];
+// Joyce (the accountant) added 9 Dec 2026.
+export const PERFORMANCE_USERS = ["homer.johnstone", "james.boyd.moss", "joyce.wanjiru"];
 
 export function canSeePerformance(username: string | null | undefined) {
   return Boolean(username) && PERFORMANCE_USERS.includes(String(username).trim().toLowerCase());
@@ -37,4 +38,12 @@ export const INVOICE_NUMBER_USERS = ["homer.johnstone", "james.boyd.moss"];
 
 export function canSetInvoiceNumbers(username: string | null | undefined) {
   return Boolean(username) && INVOICE_NUMBER_USERS.includes(String(username).trim().toLowerCase());
+}
+
+// The accountant's sheet (Performance → Joyce's corrections): Joyce, Homer and James can correct the figures
+// (9 Dec 2026). Checked on the server.
+export const CORRECTION_USERS = ["joyce.wanjiru", "homer.johnstone", "james.boyd.moss"];
+
+export function canCorrectReport(username: string | null | undefined) {
+  return Boolean(username) && CORRECTION_USERS.includes(String(username).trim().toLowerCase());
 }

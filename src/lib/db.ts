@@ -217,6 +217,19 @@ async function setup() {
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_number integer;
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_date date;
     CREATE UNIQUE INDEX IF NOT EXISTS bookings_invoice_number_idx ON bookings (invoice_number) WHERE invoice_number IS NOT NULL;
+    -- The accountant's corrections to the performance figures (Homer, 9 Dec 2026): one row per vehicle and day.
+    -- status 'in' / 'out' / 'ws' (null = as booked) and income net of VAT (null = as booked). The bookings are never
+    -- changed; the performance section and its report use these instead of the booked figures for that day.
+    CREATE TABLE IF NOT EXISTS report_corrections (
+      vehicle_id text NOT NULL,
+      day date NOT NULL,
+      status text,
+      income numeric(12, 2),
+      comment text NOT NULL DEFAULT '',
+      changed_by text NOT NULL DEFAULT '',
+      changed_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (vehicle_id, day)
+    );
     -- Invoice versions (Homer, 8 Dec 2026): once a booking has an invoice number, an edit that changes what the
     -- invoice shows (dates, vehicle, driver, prices or the insurance details) keeps the number, adds one to the
     -- version and records what changed, by whom and when.
@@ -2567,7 +2580,58 @@ export type PerformanceYear = {
   days: Record<string, (number | null)[]>;
   // Hire days after today that are held or paid (paid or not yet), with their income net of VAT
   bookedAhead: { income: number; days: number; last: string | null };
+  // The accountant's corrections in this year, already applied to days (except "ws", which the report adds).
+  corrections: ReportCorrection[];
 };
+
+export type ReportCorrection = {
+  vehicleId: string;
+  day: string; // YYYY-MM-DD
+  status: "in" | "out" | "ws" | null;
+  income: number | null;
+  comment: string;
+  by: string;
+  at: string;
+  booked: { out: boolean; income: number | null }; // what the bookings said for that day
+};
+
+const CORRECTION_STATUSES = ["in", "out", "ws"] as const;
+
+// Save (or clear) one correction. Clearing: status and income both empty and no comment.
+export async function saveReportCorrection(raw: Record<string, unknown>, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const vehicleId = String(raw.vehicleId ?? "").trim().slice(0, 40);
+  if (!vehicleById(vehicleId)) throw staffError("That vehicle was not found.", 400);
+  const day = String(raw.day ?? "").trim();
+  if (dayNumber(day) === null) throw staffError("Choose a valid day.", 400);
+  if (day > todayNairobi()) throw staffError("Only days up to today can be corrected.", 400);
+  const statusRaw = String(raw.status ?? "").trim().toLowerCase();
+  const status = statusRaw ? ((CORRECTION_STATUSES as readonly string[]).includes(statusRaw) ? statusRaw : null) : null;
+  if (statusRaw && !status) throw staffError("Choose in, out or ws.", 400);
+  let income: number | null = null;
+  const incomeRaw = String(raw.income ?? "").replace(/[,\s]|KSh/gi, "");
+  if (incomeRaw !== "") {
+    income = Number(incomeRaw);
+    if (!Number.isFinite(income) || income < 0 || income > 10_000_000) throw staffError("Enter the income as a number of shillings.", 400);
+    income = Math.round(income * 100) / 100;
+  }
+  if (income !== null && (status === "in" || status === "ws")) throw staffError("Income can only be entered for a day the car was out.", 400);
+  const comment = String(raw.comment ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+  if (!status && income === null && !comment) {
+    await db.query(`DELETE FROM report_corrections WHERE vehicle_id = $1 AND day = $2::date`, [vehicleId, day]);
+    return { ok: true, cleared: true };
+  }
+  await db.query(
+    `INSERT INTO report_corrections (vehicle_id, day, status, income, comment, changed_by, changed_at)
+     VALUES ($1, $2::date, $3, $4, $5, $6, now())
+     ON CONFLICT (vehicle_id, day) DO UPDATE SET status = EXCLUDED.status, income = EXCLUDED.income, comment = EXCLUDED.comment,
+       changed_by = EXCLUDED.changed_by, changed_at = now()`,
+    [vehicleId, day, status, income, comment, by.slice(0, 60)],
+  );
+  return { ok: true, cleared: false };
+}
 
 export async function performanceYear(year: number): Promise<PerformanceYear> {
   await ensureReady();
@@ -2608,6 +2672,34 @@ export async function performanceYear(year: number): Promise<PerformanceYear> {
       list[index] = Math.round(((list[index] || 0) + perDay) * 100) / 100;
     }
   }
+  // The accountant's corrections (report_corrections), applied on top of the booked figures, up to today.
+  const fixes = await db.query<{ vehicle_id: string; day: string; status: string | null; income: string | null; comment: string; changed_by: string; changed_at: Date }>(
+    `SELECT vehicle_id, day::text, status, income, comment, changed_by, changed_at FROM report_corrections
+     WHERE day BETWEEN $1::date AND $2::date ORDER BY day, vehicle_id`,
+    [first, last],
+  );
+  const corrections: ReportCorrection[] = [];
+  for (const row of fixes.rows) {
+    const list = days[row.vehicle_id];
+    if (!list || row.day > today) continue;
+    const index = Math.round((Date.parse(row.day + "T00:00:00Z") - start) / 864e5);
+    const booked = list[index];
+    const income = row.income === null ? null : Number(row.income);
+    const status = (CORRECTION_STATUSES as readonly string[]).includes(String(row.status)) ? (row.status as "in" | "out" | "ws") : null;
+    if (status === "in" || status === "ws") list[index] = null;
+    else if (status === "out") list[index] = income ?? booked ?? 0;
+    else if (income !== null) list[index] = income;
+    corrections.push({
+      vehicleId: row.vehicle_id,
+      day: row.day,
+      status,
+      income,
+      comment: row.comment,
+      by: row.changed_by,
+      at: new Date(row.changed_at).toISOString(),
+      booked: { out: booked !== null && booked !== undefined, income: booked ?? null },
+    });
+  }
   // Booked ahead: every held or paid hire day after today, whatever the year, counted the same way as the income.
   const future = await db.query<{ vehicle_id: string; pickup_on: string; return_on: string; days: number; hire_total: number; insurance_total: number; discount: number }>(
     `SELECT vehicle_id, pickup_on::text, return_on::text, days, hire_total, insurance_total, discount
@@ -2632,6 +2724,7 @@ export async function performanceYear(year: number): Promise<PerformanceYear> {
     year,
     today,
     bookedAhead,
+    corrections,
     vehicles: yearFleet.map((vehicle) => ({
       id: vehicle.id,
       plate: vehicle.plate,
@@ -3451,6 +3544,47 @@ async function invoicedBookings(where: string, params: unknown[]): Promise<Staff
     params,
   );
   return result.rows.map((row) => mapStaff(row));
+}
+
+// Customer log → All bookings (Homer, 9 Dec 2026): every booking ever made, newest pick-up first, 50 at a time,
+// with a search across name, phone, email, reference, number plate, invoice number and insurance company.
+export async function bookingHistory(rawQuery: unknown, rawOffset: unknown) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const query = String(rawQuery ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+  const offset = Math.max(0, Math.min(100000, Math.floor(Number(rawOffset) || 0)));
+  const like = "%" + query.replace(/[\\%_]/g, (c) => "\\" + c) + "%";
+  const digits = query.replace(/^(inv)?[\s#-]*/i, "");
+  const plain = query.replace(/\s/g, "");
+  const result = await db.query(
+    `SELECT b.id, b.reference, b.vehicle_id, b.model_name, b.customer_name, b.email, b.phone,
+            b.pickup_on::text, b.return_on::text, b.pickup_time, b.return_time, b.pickup_location,
+            b.delivery_mode, b.delivery_summary, b.delivery_detail, b.delivery_manual,
+            b.days, b.daily_rate, b.hire_total, b.insurance_total, b.delivery_fee, b.total_due,
+            b.ooh, b.ooh_note, b.mpesa_code, b.status, b.staff_note, b.created_at, b.amount_paid, b.payment_log, b.price_set_by,
+            b.source, COALESCE(b.held_at, b.created_at) AS held_at, b.discount, b.discount_note, b.discount_by, b.discount_at,
+            b.overlap_approved, b.overlap_note, b.overlap_by, b.insurer, b.invoice_number, b.invoice_date::text,
+            b.invoice_version, b.invoice_revised_on::text,
+            (SELECT json_agg(json_build_object('version', r.version, 'at', r.changed_at, 'by', r.changed_by, 'changes', r.changes) ORDER BY r.version)
+              FROM invoice_revisions r WHERE r.booking_id = b.id) AS invoice_revisions,
+            EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = b.id) AS has_authorisation,
+            COUNT(*) OVER () AS total_count
+     FROM bookings b LEFT JOIN vehicles v ON v.id = b.vehicle_id
+     WHERE $1 = ''
+        OR b.customer_name ILIKE $2 OR b.email ILIKE $2 OR b.reference ILIKE $2 OR b.model_name ILIKE $2
+        OR regexp_replace(b.phone, '\\D', '', 'g') LIKE '%' || NULLIF(regexp_replace($1, '\\D', '', 'g'), '') || '%'
+        OR replace(v.plate, ' ', '') ILIKE '%' || $3 || '%'
+        OR COALESCE(b.insurer->>'company', '') ILIKE $2
+        OR b.invoice_number::text = $4
+     ORDER BY b.pickup_on DESC, b.created_at DESC
+     LIMIT 50 OFFSET $5`,
+    [query, like, plain, digits, offset],
+  );
+  return {
+    total: result.rows.length ? Number(result.rows[0].total_count) : 0,
+    bookings: result.rows.map((row) => mapStaff(row)),
+  };
 }
 
 // Every invoice made for one vehicle, newest first (Vehicle records → Invoices folder).

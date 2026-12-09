@@ -788,10 +788,13 @@ export function cleanInsurer(raw: unknown): { insurer: InsurerDetails } | { erro
     authorisationRef: t("authorisationRef", 60),
     paymentDays: Number(r.paymentDays) > 0 && Number(r.paymentDays) <= 180 ? Math.round(Number(r.paymentDays)) : INSURER_PAYMENT_DAYS,
   };
+  // Required (Homer, 9 Dec 2026): company name, KRA PIN and claim or reference number. Everything else is optional.
   if (insurer.company.length < 2) return { error: "Enter the insurance company's name." };
-  if (insurer.kraPin && !/^[A-Z]\d{9}[A-Z]$/.test(insurer.kraPin)) {
-    return { error: "Enter the company's KRA PIN as a letter, 9 digits and a letter (e.g. P051234567C), or leave it blank." };
+  if (!insurer.kraPin) return { error: "Enter the company's KRA PIN." };
+  if (!/^[A-Z]\d{9}[A-Z]$/.test(insurer.kraPin)) {
+    return { error: "Enter the company's KRA PIN as a letter, 9 digits and a letter (e.g. P051234567C)." };
   }
+  if (!insurer.claimRef) return { error: "Enter the claim or reference number." };
   if (insurer.contactEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(insurer.contactEmail)) {
     return { error: "Enter a valid email for the company contact, or leave it blank." };
   }

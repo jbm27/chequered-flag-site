@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 import { exclusiveEnd, ksh, type StaffBooking } from "../lib/hire";
 import { InsuranceBookings, InvoiceButton, InvoiceNumbers, InvoiceSearch } from "./DeskInvoices";
+import DeskBookingHistory from "./DeskBookingHistory";
 
 // Customer log on the hire desk. Built from the bookings the desk already loads, so it needs no extra storage.
 // Customers are matched by mobile number (last 9 digits, so +254 7… and 07… match), or by email if there is no number.
@@ -39,6 +40,7 @@ const TABS = [
   { id: "regular", label: "Regular hirers" },
   { id: "top", label: "Top spenders" },
   { id: "insurance", label: "Insurance bookings" },
+  { id: "history", label: "All bookings" },
 ] as const;
 type Tab = (typeof TABS)[number]["id"];
 
@@ -250,6 +252,7 @@ export default function DeskCustomers({
     regular: customers.filter((c) => c.regular).length,
     top: customers.filter((c) => c.top).length,
     insurance: bookings.filter((b) => b.insurer && (b.status === "pending" || b.status === "confirmed")).length,
+    history: null,
   };
 
   const needle = query.trim().toLowerCase();
@@ -283,7 +286,8 @@ export default function DeskCustomers({
               (tab === item.id ? "bg-[#171717] text-white" : "bg-white text-[#171717]")
             }
           >
-            {item.label} ({counts[item.id]})
+            {item.label}
+            {counts[item.id] !== null ? " (" + counts[item.id] + ")" : ""}
           </button>
         ))}
       </div>
@@ -294,6 +298,8 @@ export default function DeskCustomers({
             ? "Customers who have paid " + ksh(TOP_SPEND) + " or more in total."
             : tab === "insurance"
               ? "Hires booked by an insurance company: who authorised them, the invoice, and what is still to be paid."
+            : tab === "history"
+              ? "Every booking, however old, newest first by the day the vehicle went out. Each shows the day it was booked."
             : "Everyone who has held or paid for a hire. Regular hirers have " +
               REGULAR_HIRES +
               "+ hires; top spenders have paid " +
@@ -302,7 +308,9 @@ export default function DeskCustomers({
       </p>
       <InvoiceNumbers canSet={canSetInvoiceNumbers} refresh={bookings.map((b) => b.invoiceNumber || "").join(",")} />
       <InvoiceSearch />
-      {tab === "insurance" ? (
+      {tab === "history" ? (
+        <DeskBookingHistory onChanged={onChanged} />
+      ) : tab === "insurance" ? (
         <InsuranceBookings bookings={bookings} today={today} onOpenBooking={onOpenBooking} onChanged={onChanged} />
       ) : (
       <>

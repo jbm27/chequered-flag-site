@@ -53,29 +53,29 @@ export default function DeskInsurerFields({
         <div className="mt-2.5 grid gap-3">
           <p className="text-[13px] text-[#595959]">
             The customer above is the driver taking the car. The company pays after the car is taken, and the invoice is
-            addressed to the company.
+            addressed to the company. Fields marked * are needed; the rest can be left blank.
           </p>
           <div>
             <strong className="text-[13px] uppercase tracking-[1px] text-[#595959]">The company</strong>
             <div className="mt-1.5 grid gap-2.5 [grid-template-columns:repeat(auto-fit,minmax(190px,1fr))]">
-              {field("company", "Company name", { placeholder: "e.g. Jubilee Insurance" })}
-              {field("kraPin", "Company KRA PIN", { placeholder: "e.g. P051234567C" })}
+              {field("company", "Company name *", { placeholder: "e.g. Jubilee Insurance" })}
+              {field("kraPin", "Company KRA PIN *", { placeholder: "e.g. P051234567C" })}
               {field("address", "Address (optional)", { placeholder: "e.g. P.O Box 123, Nairobi" })}
-              {field("contactName", "Contact person")}
-              {field("contactPhone", "Contact phone")}
-              {field("contactEmail", "Contact email", { type: "email" })}
-              {field("claimRef", "Claim or reference number", { placeholder: "Printed on the invoice" })}
-              {field("paymentDays", "Days to pay the invoice", { inputMode: "numeric" })}
+              {field("contactName", "Contact person (optional)")}
+              {field("contactPhone", "Contact phone (optional)")}
+              {field("contactEmail", "Contact email (optional)", { type: "email" })}
+              {field("claimRef", "Claim or reference number *", { placeholder: "Printed on the invoice" })}
+              {field("paymentDays", "Days to pay the invoice (optional)", { inputMode: "numeric" })}
             </div>
           </div>
           <div>
             <strong className="text-[13px] uppercase tracking-[1px] text-[#595959]">Authorised by the company</strong>
             <div className="mt-1.5 grid gap-2.5 [grid-template-columns:repeat(auto-fit,minmax(190px,1fr))]">
-              {field("authorisedBy", "Authorised by (name)")}
-              {field("authorisedOn", "Date authorised", { type: "date" })}
+              {field("authorisedBy", "Authorised by (optional)")}
+              {field("authorisedOn", "Date authorised (optional)", { type: "date" })}
               <div>
                 <label htmlFor={idPrefix + "-authorisedHow"} className={label}>
-                  How
+                  How (optional)
                 </label>
                 <select
                   id={idPrefix + "-authorisedHow"}

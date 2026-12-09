@@ -17,6 +17,7 @@ import {
 } from "../lib/performance";
 import { buildReport, downloadBytes, reportDocx, reportFileName, reportPdf, reportXlsx } from "../lib/performanceReport";
 import { loadPdfLogo } from "../lib/bookingPdf";
+import DeskAccountSheet from "./DeskAccountSheet";
 
 // Performance analysis on the hire desk (owners only), modelled on the "Car Hire Analysis" spreadsheet:
 // cars out per day against the 70% utilisation target, income per day, utilisation and income per vehicle,
@@ -223,7 +224,7 @@ function plateCosts(body: { byPlate?: unknown } | null) {
   return byPlate;
 }
 
-export default function DeskPerformance({ today }: { today: string }) {
+export default function DeskPerformance({ today, canCorrect = false }: { today: string; canCorrect?: boolean }) {
   const thisYear = Number(today.slice(0, 4));
   const opening = monthPeriod(thisYear, Number(today.slice(5, 7)) - 1, today);
   const [from, setFrom] = useState(opening.start);
@@ -234,6 +235,7 @@ export default function DeskPerformance({ today }: { today: string }) {
   const [sample, setSample] = useState(false);
   const [maint, setMaint] = useState<MaintState>({ state: "loading" });
   const [showExport, setShowExport] = useState(false);
+  const [showSheet, setShowSheet] = useState(false);
   const [exportMonths, setExportMonths] = useState<number[]>([]);
   const [exportFormat, setExportFormat] = useState<"pdf" | "docx" | "xlsx">("pdf");
   const [exporting, setExporting] = useState(false);
@@ -395,6 +397,18 @@ export default function DeskPerformance({ today }: { today: string }) {
         >
           Download report
         </button>
+        {canCorrect && (
+          <button
+            type="button"
+            aria-expanded={showSheet}
+            disabled={sample || !years[year]}
+            title={sample ? "Untick sample figures to correct the real figures" : undefined}
+            onClick={() => setShowSheet((v) => !v)}
+            className="inline-flex min-h-[40px] items-center rounded-lg border border-[#171717] bg-white px-4 text-[13px] font-bold text-[#171717] disabled:opacity-40"
+          >
+            Accountant&apos;s sheet
+          </button>
+        )}
         <label className="flex items-center gap-2 text-sm font-semibold">
           <input id="perfSample" type="checkbox" checked={sample} onChange={(e) => setSample(e.target.checked)} className="h-5 w-5" />
           Show sample figures
@@ -442,6 +456,20 @@ export default function DeskPerformance({ today }: { today: string }) {
 
       {error && <p className="text-sm font-bold text-[#a50e0e]">{error}</p>}
 
+      {showSheet && !sample && years[year] && (
+        <DeskAccountSheet
+          data={years[year]}
+          startMonth={year < thisYear ? month : Math.min(month, Number(today.slice(5, 7)) - 1)}
+          onSaved={async () => {
+            const response = await fetch("/api/hire/staff/performance?year=" + year, { cache: "no-store" });
+            const body = await response.json();
+            if (response.ok) {
+              loadedYears.current[year] = body as YearData;
+              setYears({ ...loadedYears.current });
+            }
+          }}
+        />
+      )}
       {showExport && (
         <div className="rounded-[10px] border border-[#171717] bg-white p-4">
           <strong className="block text-[15px]">Download a report</strong>

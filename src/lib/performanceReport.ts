@@ -59,7 +59,18 @@ function monthBlock(data: YearData, s: MonthStats, workshop?: WorkshopDays): Blo
   const startIdx = (Date.UTC(data.year, s.month, 1) - Date.UTC(data.year, 0, 1)) / 864e5;
   const iso = (i: number) => new Date(Date.UTC(data.year, s.month, i + 1)).toISOString().slice(0, 10);
   const ordered = [...s.perVehicle].sort((a, b) => (group(a.v.category) === group(b.v.category) ? 0 : group(a.v.category) === "saloon" ? -1 : 1));
-  const wsSet = (v: PerfVehicle) => new Set(workshop?.byPlate[v.plate] || []);
+  // Workshop days from the job cards, then the accountant's corrections on top (in / out / ws for a day).
+  const fixes = new Map((data.corrections || []).map((c) => [c.vehicleId + "|" + c.day, c]));
+  const wsSet = (v: PerfVehicle) => {
+    const set = new Set(workshop?.byPlate[v.plate] || []);
+    for (const c of data.corrections || []) {
+      if (c.vehicleId !== v.id) continue;
+      if (c.status === "ws") set.add(c.day);
+      else if (c.status) set.delete(c.day);
+    }
+    return set;
+  };
+  const mark = (v: PerfVehicle, i: number, text: string) => (fixes.has(v.id + "|" + iso(i)) ? text + "*" : text);
   const dayCols = Array.from({ length: s.dim }, (_, i) => String(i + 1));
   const targetToDate = UTILISATION_TARGET * s.reportDays;
 
@@ -78,13 +89,13 @@ function monthBlock(data: YearData, s: MonthStats, workshop?: WorkshopDays): Blo
       if (value !== null && value !== undefined) {
         out += 1;
         perDayOut[i] += 1;
-        return "out";
+        return mark(v, i, "out");
       }
       if (ws.has(iso(i))) {
         shop += 1;
-        return "ws";
+        return mark(v, i, "ws");
       }
-      return "in";
+      return mark(v, i, "in");
     });
     wsDays[group(v.category)] += shop;
     outDays[group(v.category)] += out;
@@ -164,6 +175,20 @@ function monthBlock(data: YearData, s: MonthStats, workshop?: WorkshopDays): Blo
     },
   ];
 
+  const monthFixes = (data.corrections || []).filter((c) => Number(c.day.slice(5, 7)) - 1 === s.month && Number(c.day.slice(0, 4)) === data.year);
+  const plateOf = (id: string) => data.vehicles.find((v) => v.id === id)?.plate || id;
+  const fixTable: Table = {
+    columns: ["Date", "Vehicle", "From the bookings", "Changed to", "Comment", "By"],
+    rows: monthFixes.map((c) => [
+      Number(c.day.slice(8, 10)) + " " + MONTHS[s.month],
+      plateOf(c.vehicleId),
+      c.booked.out ? "out, " + cellText(ksh(c.booked.income || 0)) : "not out",
+      c.status === "in" || c.status === "ws" ? c.status : c.status === null && c.income === null ? "(comment only)" : "out, " + cellText(ksh(c.income ?? c.booked.income ?? 0)),
+      c.comment || "",
+      c.by,
+    ]),
+  };
+
   const workshopNote =
     !workshop
       ? " Workshop days were not included in this download."
@@ -189,6 +214,9 @@ function monthBlock(data: YearData, s: MonthStats, workshop?: WorkshopDays): Blo
         note: "Hire and collision damage waiver from each booking, net of 16% VAT, spread over its hire days. Delivery is not included.",
         table: income,
       },
+      ...(monthFixes.length
+        ? [{ heading: "Corrections by the accountant", note: "Days marked * in the calendar were corrected on the desk (Accountant's sheet). The bookings themselves are unchanged.", table: fixTable }]
+        : []),
       {
         heading: "Performance statistics",
         note: "Targets: KSh 2,500 a day per saloon and KSh 8,500 a day per SUV or 4x4, at " + Math.round(UTILISATION_TARGET * 100) + "% utilisation.",
@@ -371,9 +399,10 @@ function sheetXml(report: Report, block: Block): { xml: string; anchors: Anchor[
     rows.push(`<row r="${r}"${height ? ` ht="${height}" customHeight="1"` : ""}>${xmlCells}</row>`);
   };
   const style = (cell: Cell, bold: boolean) => {
-    if (cell === "out") return 12;
-    if (cell === "ws") return 13;
-    if (cell === "in") return 14;
+    const plain = typeof cell === "string" ? cell.replace(/\*$/, "") : cell;
+    if (plain === "out") return 12;
+    if (plain === "ws") return 13;
+    if (plain === "in") return 14;
     if (!cell || typeof cell === "string") return bold ? 1 : 0;
     if (cell.f === "ksh") return bold ? 7 : 2;
     if (cell.f === "pct") return bold ? 8 : 3;
@@ -523,8 +552,10 @@ function docTable(table: Table) {
     widths = [first, ...Array.from({ length: n - 1 }, () => rest)];
   }
   const size = compact ? 10 : 18;
-  const fill = (c: Cell, head?: boolean) =>
-    head ? "F2F2F0" : c === "out" ? "D9EAD3" : c === "ws" ? "FCE5CD" : "";
+  const fill = (c: Cell, head?: boolean) => {
+    const plain = typeof c === "string" ? c.replace(/\*$/, "") : c;
+    return head ? "F2F2F0" : plain === "out" ? "D9EAD3" : plain === "ws" ? "FCE5CD" : "";
+  };
   const cell = (c: Cell, i: number, opts: { bold?: boolean; head?: boolean }) => {
     const shade = fill(c, opts.head);
     const centre = compact && i > 0;
@@ -746,8 +777,9 @@ export function reportPdf(report: Report, logo?: BookingPdfData["logo"]): Uint8A
           text(fitted(s, first - 6, bold, size), M + 3, size, bold);
           return;
         }
-        if (compact && (c === "out" || c === "ws")) {
-          ops += (c === "out" ? "0.85 0.92 0.83 rg " : "0.99 0.87 0.75 rg ") + (edges[i - 1] + 0.4).toFixed(2) + " " + (y - size * 0.55).toFixed(2) + " " + (edges[i] - edges[i - 1] - 0.8).toFixed(2) + " " + (rowH - 0.6).toFixed(2) + " re f\n";
+        const plain = typeof c === "string" ? c.replace(/\*$/, "") : c;
+        if (compact && (plain === "out" || plain === "ws")) {
+          ops += (plain === "out" ? "0.85 0.92 0.83 rg " : "0.99 0.87 0.75 rg ") + (edges[i - 1] + 0.4).toFixed(2) + " " + (y - size * 0.55).toFixed(2) + " " + (edges[i] - edges[i - 1] - 0.8).toFixed(2) + " " + (rowH - 0.6).toFixed(2) + " re f\n";
         }
         if (compact && isDay[i] && typeof c === "string") centre(s, (edges[i - 1] + edges[i]) / 2, size, bold || c === "ws", c === "in");
         else right(s, xRight(i) - (compact ? 2 : 3), size, bold);

@@ -16,6 +16,19 @@ export type YearData = {
   vehicles: PerfVehicle[];
   days: Record<string, (number | null)[]>;
   bookedAhead?: BookedAhead;
+  corrections?: ReportCorrection[];
+};
+
+// The accountant's corrections (Performance → Accountant's sheet). Already applied to days on the server, except ws.
+export type ReportCorrection = {
+  vehicleId: string;
+  day: string;
+  status: "in" | "out" | "ws" | null;
+  income: number | null;
+  comment: string;
+  by: string;
+  at: string;
+  booked: { out: boolean; income: number | null };
 };
 
 // Workshop days per number plate (ISO dates), from the workshop system. "unavailable" when some cars could not be read.

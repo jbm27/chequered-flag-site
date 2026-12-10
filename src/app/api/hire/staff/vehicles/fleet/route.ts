@@ -27,7 +27,7 @@ async function requireFleetUser() {
     throw error;
   }
   if (!canManageFleet(staff.username)) {
-    const error = new Error("Only Homer and James can add or remove vehicles.");
+    const error = new Error("Only Homer, James and Joyce can add or remove vehicles.");
     (error as Error & { status?: number }).status = 403;
     throw error;
   }

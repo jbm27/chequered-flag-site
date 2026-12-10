@@ -66,13 +66,13 @@ export async function POST(request: Request) {
     const staff = await requireStaff();
     if (body.action === "setNext") {
       if (!canSetInvoiceNumbers(staff.username)) {
-        return NextResponse.json({ error: "Only Homer and James can set invoice numbers." }, { status: 403 });
+        return NextResponse.json({ error: "Only Homer, James and Joyce can set invoice numbers." }, { status: 403 });
       }
       return NextResponse.json(await setNextInvoiceNumber(body.value, staff.username), { headers: { "Cache-Control": "no-store" } });
     }
     if (body.action === "setNumber") {
       if (!canSetInvoiceNumbers(staff.username)) {
-        return NextResponse.json({ error: "Only Homer and James can change invoice numbers." }, { status: 403 });
+        return NextResponse.json({ error: "Only Homer, James and Joyce can change invoice numbers." }, { status: 403 });
       }
       return NextResponse.json(await setInvoiceNumber(String(body.bookingId ?? ""), body.value, staff.username), {
         headers: { "Cache-Control": "no-store" },

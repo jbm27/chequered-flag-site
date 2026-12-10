@@ -55,6 +55,8 @@ const FLEET_LIST: Omit<FleetVehicle, "make">[] = [
   { id: "v17", model: "Nissan Bluebird", plate: "KCC 874Y", category: "saloon", seats: 5, rate: 3500, addon: 1500 },
   { id: "v18", model: "Nissan Bluebird", plate: "KCE 254P", category: "saloon", seats: 5, rate: 3500, addon: 1500 },
   { id: "v19", model: "Nissan Bluebird", plate: "KCF 964M", category: "saloon", seats: 5, rate: 3500, addon: 1500 },
+  // Added 10 Dec 2026 (Homer). Its id is not "v" + a number, so it can never clash with a vehicle added on the desk.
+  { id: "kdy573m", model: "Toyota Hybrid", plate: "KDY 573M", category: "saloon", seats: 5, rate: 3500, addon: 1500 },
   { id: "v21", model: "Nissan X-Trail", plate: "KCD 327C", category: "suv", seats: 5, rate: 7500, addon: 2000 },
   { id: "v22", model: "Nissan X-Trail", plate: "KCS 356S", category: "suv", seats: 5, rate: 7500, addon: 2000 },
   { id: "v24", model: "Toyota Prado", plate: "KBP 406F", category: "4x4", seats: 5, rate: 13000, addon: 2000 },
@@ -95,8 +97,11 @@ export type FleetChange = {
 
 export function applyFleetChanges(changes: FleetChange[]) {
   const removed = new Set(changes.filter((c) => c.removedAt).map((c) => c.vehicleId));
+  // A vehicle that is in the list above as well as added on the desk (same id or plate) is only counted once.
+  const plateKey = (plate: string) => plate.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const listed = new Set(BASE_FLEET.flatMap((v) => [v.id, plateKey(v.plate)]));
   const added: FleetVehicle[] = changes
-    .filter((c) => c.added && !c.removedAt)
+    .filter((c) => c.added && !c.removedAt && !listed.has(c.vehicleId) && !listed.has(plateKey(c.plate)))
     .map((c) => ({ id: c.vehicleId, model: c.model, make: c.make, plate: c.plate, category: c.category, seats: c.seats, rate: c.rate, addon: c.addon }));
   const next = [...BASE_FLEET.filter((v) => !removed.has(v.id)), ...added];
   FLEET.splice(0, FLEET.length, ...next);

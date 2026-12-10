@@ -60,6 +60,20 @@ export function invoiceFromBooking(booking: StaffBooking, make: string, logo?: D
     unit: ksh(exVat(booking.hireTotal / days)),
     amount: ksh(exVat(booking.hireTotal)),
   });
+  // Replacement and extra cars used during the hire (Homer, 10 Dec 2026): one line each, on the same invoice.
+  const extras = booking.extraVehicles || [];
+  if (extras.length && booking.plate) lines[0].description = lines[0].description.replace("Car rental, " + make, "Car rental, " + make + " " + booking.plate);
+  for (const extra of extras) {
+    const n = Math.max(1, extra.days);
+    lines.push({
+      description:
+        "Car rental, " + extra.make + (extra.plate ? " " + extra.plate : "") + " (" + dayMonth(extra.pickup) + " " + extra.pickTime + " to " +
+        dayMonth(extra.returnOn) + " " + extra.retTime + ")" + (extra.note && !/^Added by /.test(extra.note) ? ", " + extra.note.replace(/ · Added by .*$/, "") : ""),
+      qty: n.toFixed(1),
+      unit: ksh(exVat(extra.charge / n)),
+      amount: ksh(exVat(extra.charge)),
+    });
+  }
   if (booking.insuranceTotal > 0) {
     lines.push({
       description: "Collision damage waiver",
@@ -100,6 +114,7 @@ export function invoiceFromBooking(booking: StaffBooking, make: string, logo?: D
   // vehicle, the insured's own vehicle and the claim number.
   const vehicle = [
     (ins ? "Our vehicle: " : "Vehicle: ") + make + (booking.plate ? ", " + booking.plate : ""),
+    ...extras.map((x) => "Also used: " + x.make + (x.plate ? ", " + x.plate : "") + " (" + dayMonth(x.pickup) + " to " + dayMonth(x.returnOn) + ")"),
     ...(ins ? [] : ["Hired by: " + booking.customerName]),
     ...(ins && (ins.claimVehicleReg || ins.claimVehicleMake)
       ? ["Insured vehicle: " + [ins.claimVehicleReg, ins.claimVehicleMake].filter(Boolean).join(", ")]

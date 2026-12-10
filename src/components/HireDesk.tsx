@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { addDays, balanceOf, dayNumber, exclusiveEnd, formatDay, insurerAuthorised, ksh, todayNairobi, type PublicBookingResult, type StaffBooking, type VehicleCategory } from "../lib/hire";
 import DeskAddBooking from "./DeskAddBooking";
 import DeskEditBooking from "./DeskEditBooking";
+import DeskExtraVehicles from "./DeskExtraVehicles";
 import DeskVehicleEdit from "./DeskVehicleEdit";
 import DeskFleetManage, { RemoveVehicle } from "./DeskFleetManage";
 import DeskVehicleJobs from "./DeskVehicleJobs";
@@ -561,7 +562,9 @@ export default function HireDesk() {
   }, [hover]);
 
   function pick(id: string) {
-    setSelectedId(id);
+    // A replacement or extra car's bar opens its main booking.
+    const main = bookings.find((b) => b.extraVehicles?.some((x) => x.id === id));
+    setSelectedId(main ? main.id : id);
     setEditingId("");
     setDetailOpen(true);
     window.setTimeout(() => {
@@ -580,12 +583,39 @@ export default function HireDesk() {
     () => bookings.filter((booking) => (booking.status === "pending" || booking.status === "confirmed") && booking.vehicleId),
     [bookings],
   );
+  // The calendar, vehicle cards and availability also show each booking's replacement and extra cars (Homer,
+  // 10 Dec 2026), as bars of their own that open the main booking. Counts and lists use holds.
+  const carHolds = useMemo(
+    () => [
+      ...holds,
+      ...holds.flatMap((b) =>
+        (b.extraVehicles || []).map(
+          (x): StaffBooking => ({
+            ...b,
+            id: x.id,
+            vehicleId: x.vehicleId,
+            plate: x.plate,
+            model: x.model,
+            pickup: x.pickup,
+            returnOn: x.returnOn,
+            pickTime: x.pickTime,
+            retTime: x.retTime,
+            days: x.days,
+            customerName: b.customerName + " (" + (x.note && !x.note.startsWith("Added by") ? "replacement" : "extra car") + ")",
+            extraVehicles: [],
+            parentId: b.id,
+          }),
+        ),
+      ),
+    ],
+    [holds],
+  );
   // A vehicle is flagged once a hire's return time has passed and its record has not been saved since.
   const nowMs = Date.now();
   const backFromHire = new Map<string, { booking: StaffBooking; at: number }>();
   for (const vehicle of fleet) {
     let last: { booking: StaffBooking; at: number } | null = null;
-    for (const booking of holds) {
+    for (const booking of carHolds) {
       if (booking.vehicleId !== vehicle.id) continue;
       const at = Date.parse(booking.returnOn + "T" + booking.retTime + ":00+03:00");
       if (Number.isFinite(at) && at <= nowMs && (!last || at > last.at)) last = { booking, at };
@@ -650,7 +680,7 @@ export default function HireDesk() {
   const calRows = fleet
     .filter((vehicle) => type === "all" || vehicle.category === type)
     .map((vehicle) => {
-      const mine = holds.filter((booking) => booking.vehicleId === vehicle.id);
+      const mine = carHolds.filter((booking) => booking.vehicleId === vehicle.id);
       const busy = mine.some((booking) => {
         const start = num(booking.pickup);
         const end = num(lastHireDay(booking.pickup, booking.returnOn));
@@ -750,7 +780,7 @@ export default function HireDesk() {
     const counts = availDays.map((day) => {
       const iso = isoOf(day.n);
       const busy = ids.filter((id) =>
-        holds.some((booking) => booking.vehicleId === id && booking.pickup <= iso && iso < exclusiveEnd(booking.pickup, booking.returnOn)),
+        carHolds.some((booking) => booking.vehicleId === id && booking.pickup <= iso && iso < exclusiveEnd(booking.pickup, booking.returnOn)),
       ).length;
       return ids.length - busy;
     });
@@ -778,7 +808,7 @@ export default function HireDesk() {
     .sort((a, b) => (a.status === b.status ? b.createdAt.localeCompare(a.createdAt) : a.status === "pending" ? -1 : 1));
 
   // Schedule
-  const schedule = holds
+  const schedule = carHolds
     .flatMap((booking) => {
       const vehicle = booking.vehicleId ? fleetById[booking.vehicleId] : null;
       const name = vehicle ? vehicle.plate + " " + (vehicle.make || vehicle.model) : booking.model;
@@ -800,7 +830,7 @@ export default function HireDesk() {
     .filter((vehicle) => !vehFlagOnly || backFromHire.has(vehicle.id))
     .filter((vehicle) => matches(vehQuery, [vehicle.model, vehicle.make, vehicle.plate, vehicle.year ? String(vehicle.year) : ""]))
     .map((vehicle) => {
-      const mine = holds
+      const mine = carHolds
         .filter((booking) => booking.vehicleId === vehicle.id)
         .sort((a, b) => a.pickup.localeCompare(b.pickup));
       const now = mine.find((booking) => booking.pickup <= today && lastHireDay(booking.pickup, booking.returnOn) >= today) || null;
@@ -1113,7 +1143,7 @@ export default function HireDesk() {
         )}
 
         {showAdd && fleet.length > 0 && (
-          <DeskAddBooking fleet={fleet} holds={holds} onDone={bookingAdded} onClose={() => setShowAdd(false)} />
+          <DeskAddBooking fleet={fleet} holds={carHolds} onDone={bookingAdded} onClose={() => setShowAdd(false)} />
         )}
 
         {showTeam && (
@@ -1708,11 +1738,23 @@ export default function HireDesk() {
                 key={selected.id}
                 booking={selected}
                 fleet={fleet}
-                holds={holds}
+                holds={carHolds}
                 onClose={() => setEditingId("")}
                 onSaved={async () => {
                   setEditingId("");
                   setNotice(selected.reference + " updated.");
+                  await loadBookings();
+                }}
+              />
+            )}
+            {detailOpen && (
+              <DeskExtraVehicles
+                key={"x" + selected.id}
+                booking={selected}
+                fleet={fleet}
+                holds={carHolds}
+                onChanged={async (message) => {
+                  setNotice(message);
                   await loadBookings();
                 }}
               />
@@ -1763,11 +1805,11 @@ export default function HireDesk() {
                         ? selected.plate + " " + (fleet.find((v) => v.id === selected.vehicleId)?.make || selected.model)
                         : selected.model + " (not assigned yet)"}
                     </strong>
-                    {(selected.overlapApproved || clashesFor(selected.vehicleId || "", selected.pickup, selected.returnOn, holds, selected.id).length > 0) && (
+                    {(selected.overlapApproved || clashesFor(selected.vehicleId || "", selected.pickup, selected.returnOn, carHolds, selected.id).length > 0) && (
                       <span className="mt-1 block rounded-lg border border-[#f1a9a3] bg-[#fce8e6] px-2 py-1 text-xs text-[#5c0b0b]">
                         <strong>⇄ {selected.overlapApproved ? "Approved overlap" : "Shares this vehicle"}</strong>
                         {(() => {
-                          const others = clashesFor(selected.vehicleId || "", selected.pickup, selected.returnOn, holds, selected.id);
+                          const others = clashesFor(selected.vehicleId || "", selected.pickup, selected.returnOn, carHolds, selected.id);
                           return others.length ? " with " + others.map((b) => b.reference + " (" + b.customerName + ")").join(", ") : " (no longer overlapping)";
                         })()}
                         <span className="block">
@@ -1780,7 +1822,7 @@ export default function HireDesk() {
                       key={selected.id + ":" + (selected.vehicleId || "")}
                       booking={selected}
                       fleet={fleet}
-                      holds={holds}
+                      holds={carHolds}
                       onSaved={async (text) => {
                         setMessage("");
                         setNotice(text);

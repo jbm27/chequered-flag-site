@@ -46,6 +46,7 @@ import {
   formatDayShort,
   type InsurerDetails,
   PROFORMA_START,
+  type ExtraVehicle,
 } from "./hire";
 
 const SESSION_DAYS = 14;
@@ -223,6 +224,25 @@ async function setup() {
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS proforma_number integer;
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS proforma_date date;
     CREATE UNIQUE INDEX IF NOT EXISTS bookings_proforma_number_idx ON bookings (proforma_number) WHERE proforma_number IS NOT NULL;
+    -- Replacement and extra cars on a booking (Homer, 10 Dec 2026), e.g. a saloon for three days while the hired
+    -- Prado is repaired. Each is a row in bookings with parent_id set to the main booking, so it holds that vehicle
+    -- for those days (availability, calendar, gate log, Performance) like any hire. Its hire_total is its charge; its
+    -- total_due is 0 because the main booking's total includes it, and it shows on the main booking's one invoice.
+    -- It keeps the main booking's status (the trigger below), and is left out of the desk's booking lists.
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS parent_id uuid;
+    CREATE INDEX IF NOT EXISTS bookings_parent_idx ON bookings (parent_id) WHERE parent_id IS NOT NULL;
+    CREATE OR REPLACE FUNCTION bookings_sync_extra_status() RETURNS trigger AS $fn$
+    BEGIN
+      UPDATE bookings SET status = NEW.status,
+             confirmed_at = CASE WHEN NEW.status = 'confirmed' THEN COALESCE(confirmed_at, now()) ELSE confirmed_at END
+       WHERE parent_id = NEW.id AND status <> 'cancelled' AND status <> NEW.status;
+      RETURN NEW;
+    END;
+    $fn$ LANGUAGE plpgsql;
+    DROP TRIGGER IF EXISTS bookings_sync_extra_status ON bookings;
+    CREATE TRIGGER bookings_sync_extra_status AFTER UPDATE OF status ON bookings
+      FOR EACH ROW WHEN (NEW.parent_id IS NULL AND NEW.status IS DISTINCT FROM OLD.status)
+      EXECUTE FUNCTION bookings_sync_extra_status();
     -- A company's KRA PIN on an ordinary (non-insurance) booking, printed on its invoice (Homer, 10 Dec 2026).
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS customer_pin text NOT NULL DEFAULT '';
     -- Regular customers and companies (Homer, 10 Dec 2026): uploaded from the company list spreadsheet and saved
@@ -1379,11 +1399,12 @@ export async function listBookings() {
      FROM bookings
      -- Every booking still current or upcoming (so one made months ahead never drops off the desk),
      -- plus the 300 most recently made for history.
-     WHERE return_on >= (now() AT TIME ZONE 'Africa/Nairobi')::date - 60
-        OR id IN (SELECT id FROM bookings ORDER BY created_at DESC LIMIT 300)
+     WHERE parent_id IS NULL
+       AND (return_on >= (now() AT TIME ZONE 'Africa/Nairobi')::date - 60
+            OR id IN (SELECT id FROM bookings WHERE parent_id IS NULL ORDER BY created_at DESC LIMIT 300))
      ORDER BY created_at DESC`,
   );
-  return result.rows.map((row) => mapStaff(row));
+  return attachExtras(result.rows.map((row) => mapStaff(row)));
 }
 
 function staffError(message: string, status: number) {
@@ -1798,7 +1819,8 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
         400,
       );
     }
-    const total = hireTotal + insuranceTotal + (fee || 0) - discount;
+    // Replacement and extra cars on the booking are charged on top (their charges are kept on their own rows).
+    const total = hireTotal + insuranceTotal + (fee || 0) - discount + (await extrasCharge(client, id));
     let amountPaid: number | null = null; // null keeps what is stored
     if (raw.amountPaid !== undefined && String(raw.amountPaid).trim() !== "") {
       amountPaid = wholeShillings(raw.amountPaid);
@@ -1969,7 +1991,7 @@ export async function setDiscount(id: string, raw: { amount?: unknown; note?: un
     const row = current.rows[0];
     if (!row) throw staffError("That booking was not found.", 404);
     if (row.status === "cancelled") throw staffError("Closed bookings can't be discounted.", 409);
-    const normal = Number(row.hire_total) + Number(row.insurance_total) + Number(row.delivery_fee || 0);
+    const normal = Number(row.hire_total) + Number(row.insurance_total) + Number(row.delivery_fee || 0) + (await extrasCharge(client, id));
     if (amount > normal) throw staffError("The discount can't be more than the normal price of " + ksh(normal) + ".", 400);
     // Bookings confirmed before part payments existed have 0 stored; confirmed means paid in full.
     const paid = row.status === "confirmed" && !Number(row.amount_paid) ? Number(row.total_due) : Number(row.amount_paid);
@@ -2029,7 +2051,7 @@ export async function bookingNotices(username: string) {
   const result = await db.query(
     `SELECT id, reference, customer_name, model_name, pickup_on::text, return_on::text, status, source, total_due, created_at, staff_note
      FROM bookings
-     WHERE COALESCE(staff_note, '') NOT LIKE $1
+     WHERE COALESCE(staff_note, '') NOT LIKE $1 AND parent_id IS NULL
      ORDER BY created_at DESC
      LIMIT 30`,
     ["Added on the desk by " + username.replace(/[\\%_]/g, "\\$&") + "%"],
@@ -3464,8 +3486,11 @@ async function issueFinalOnCollection(bookingId: string) {
   const client = await db.connect();
   try {
     await client.query("BEGIN");
-    await client.query(`SELECT 1 FROM bookings WHERE id = $1 FOR UPDATE`, [bookingId]);
-    await assignInvoiceNumber(client, bookingId);
+    // A replacement car going out belongs to its main booking, which has the invoice.
+    const main = await client.query<{ id: string }>(`SELECT COALESCE(parent_id, id)::text AS id FROM bookings WHERE id = $1`, [bookingId]);
+    const id = main.rows[0]?.id || bookingId;
+    await client.query(`SELECT 1 FROM bookings WHERE id = $1 FOR UPDATE`, [id]);
+    await assignInvoiceNumber(client, id);
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
@@ -3676,7 +3701,7 @@ async function invoicedBookings(where: string, params: unknown[], withProforma =
      LIMIT 500`,
     params,
   );
-  return result.rows.map((row) => mapStaff(row));
+  return attachExtras(result.rows.map((row) => mapStaff(row)));
 }
 
 // Customer log → All bookings (Homer, 9 Dec 2026): every booking ever made, newest pick-up first, 50 at a time,
@@ -3704,19 +3729,19 @@ export async function bookingHistory(rawQuery: unknown, rawOffset: unknown) {
             EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = b.id) AS has_authorisation,
             COUNT(*) OVER () AS total_count
      FROM bookings b LEFT JOIN vehicles v ON v.id = b.vehicle_id
-     WHERE $1 = ''
+     WHERE b.parent_id IS NULL AND ($1 = ''
         OR b.customer_name ILIKE $2 OR b.email ILIKE $2 OR b.reference ILIKE $2 OR b.model_name ILIKE $2
         OR regexp_replace(b.phone, '\\D', '', 'g') LIKE '%' || NULLIF(regexp_replace($1, '\\D', '', 'g'), '') || '%'
         OR replace(v.plate, ' ', '') ILIKE '%' || $3 || '%'
         OR COALESCE(b.insurer->>'company', '') ILIKE $2
-        OR b.invoice_number::text = $4 OR b.proforma_number::text = $4
+        OR b.invoice_number::text = $4 OR b.proforma_number::text = $4)
      ORDER BY b.pickup_on DESC, b.created_at DESC
      LIMIT 50 OFFSET $5`,
     [query, like, plain, digits, offset],
   );
   return {
     total: result.rows.length ? Number(result.rows[0].total_count) : 0,
-    bookings: result.rows.map((row) => mapStaff(row)),
+    bookings: await attachExtras(result.rows.map((row) => mapStaff(row))),
   };
 }
 
@@ -3749,7 +3774,7 @@ async function listBookingById(id: string): Promise<StaffBooking | null> {
      FROM bookings WHERE id = $1`,
     [id],
   );
-  return result.rows[0] ? mapStaff(result.rows[0]) : null;
+  return result.rows[0] ? (await attachExtras([mapStaff(result.rows[0])]))[0] : null;
 }
 
 // The insurance company's authorisation file (PDF or photo), at most 4 MB.
@@ -3978,4 +4003,166 @@ export async function setDirectoryInsurer(id: unknown, insurer: boolean, by: str
   ]);
   if (!saved.rows[0]) throw staffError("That company was not found.", 404);
   return mapDirectory(saved.rows[0]);
+}
+
+// ---------- Replacement and extra cars on a booking (Homer, 10 Dec 2026) ----------
+
+// The charges of a booking's replacement and extra cars (already in its total_due).
+async function extrasCharge(client: PoolClient, id: string) {
+  const sum = await client.query<{ n: string | null }>(
+    `SELECT SUM(hire_total) AS n FROM bookings WHERE parent_id = $1 AND status <> 'cancelled'`,
+    [id],
+  );
+  return Number(sum.rows[0]?.n || 0);
+}
+
+// Adds each booking's replacement and extra cars (its rows with parent_id), for the desk and the invoice.
+async function attachExtras(bookings: StaffBooking[]): Promise<StaffBooking[]> {
+  const db = pool();
+  if (!db || !bookings.length) return bookings;
+  const result = await db.query(
+    `SELECT id::text, parent_id::text, vehicle_id, model_name, pickup_on::text, return_on::text, pickup_time, return_time,
+            days, hire_total, staff_note
+     FROM bookings
+     WHERE parent_id = ANY($1::uuid[]) AND status <> 'cancelled'
+     ORDER BY pickup_on, pickup_time`,
+    [bookings.map((b) => b.id)],
+  );
+  const byParent = new Map<string, ExtraVehicle[]>();
+  for (const row of result.rows) {
+    const vehicle = row.vehicle_id ? vehicleById(String(row.vehicle_id)) : null;
+    const list = byParent.get(String(row.parent_id)) || [];
+    list.push({
+      id: String(row.id),
+      vehicleId: String(row.vehicle_id || ""),
+      plate: vehicle?.plate || "",
+      make: vehicle?.make || String(row.model_name),
+      model: String(row.model_name),
+      pickup: String(row.pickup_on),
+      returnOn: String(row.return_on),
+      pickTime: String(row.pickup_time),
+      retTime: String(row.return_time),
+      days: Number(row.days),
+      charge: Number(row.hire_total),
+      note: String(row.staff_note || ""),
+    });
+    byParent.set(String(row.parent_id), list);
+  }
+  return bookings.map((b) => (byParent.has(b.id) ? { ...b, extraVehicles: byParent.get(b.id) } : b));
+}
+
+// Adds a replacement or extra car to a held or paid booking, for days within its hire. The car must be free on
+// those days. Its charge is added to the booking's total (so the invoice gets a new version if it has a number).
+export async function addExtraVehicle(
+  parentId: string,
+  raw: { vehicleId?: unknown; pickup?: unknown; returnOn?: unknown; pickTime?: unknown; retTime?: unknown; charge?: unknown; note?: unknown },
+  by: string,
+) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(parentId)) throw staffError("That booking was not found.", 404);
+  const vehicleId = String(raw.vehicleId ?? "");
+  const vehicle = FLEET.find((v) => v.id === vehicleId);
+  if (!vehicle) throw staffError("Choose the car to add.", 400);
+  const pickup = String(raw.pickup ?? "");
+  const returnOn = String(raw.returnOn ?? "");
+  const pickTime = String(raw.pickTime ?? "");
+  const retTime = String(raw.retTime ?? "");
+  if (dayNumber(pickup) === null || dayNumber(returnOn) === null) throw staffError("Choose the days the car is used.", 400);
+  if (returnOn < pickup) throw staffError("The car's return date must be on or after the day it goes out.", 400);
+  if (!(HOURS as readonly string[]).includes(pickTime) || !(HOURS as readonly string[]).includes(retTime)) throw staffError("Choose the times.", 400);
+  const charge = wholeShillings(raw.charge);
+  if (charge === null || charge > 10_000_000) throw staffError("Enter the charge for this car in whole shillings (0 if it's free).", 400);
+  const note = String(raw.note ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+  const days = hireDays(pickup, returnOn, pickTime, retTime);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const found = await client.query<{ status: string; reference: string; vehicle_id: string | null; pickup_on: string; return_on: string; parent_id: string | null }>(
+      `SELECT status, reference, vehicle_id, pickup_on::text, return_on::text, parent_id::text FROM bookings WHERE id = $1 FOR UPDATE`,
+      [parentId],
+    );
+    const parent = found.rows[0];
+    if (!parent || parent.parent_id) throw staffError("That booking was not found.", 404);
+    if (parent.status !== "pending" && parent.status !== "confirmed") throw staffError("Only a held or paid booking can have another car added.", 409);
+    if (pickup < parent.pickup_on || returnOn > parent.return_on) {
+      throw staffError("The car must be used within the hire (" + formatDayShort(parent.pickup_on) + " to " + formatDayShort(parent.return_on) + "). Change the booking's dates first if the hire is longer.", 400);
+    }
+    if (vehicleId === parent.vehicle_id) throw staffError(vehicle.plate + " is already the main car on this booking.", 400);
+    await client.query("SELECT id FROM vehicles WHERE id = $1 FOR UPDATE", [vehicleId]);
+    const clash = await client.query<{ reference: string }>(
+      `SELECT COALESCE(p.reference, b.reference) AS reference FROM bookings b LEFT JOIN bookings p ON p.id = b.parent_id
+       WHERE b.vehicle_id = $1 AND b.status IN ('pending', 'confirmed')
+         AND b.pickup_on < $3::date AND $2::date < CASE WHEN b.return_on > b.pickup_on THEN b.return_on ELSE b.pickup_on + 1 END
+       LIMIT 1`,
+      [vehicleId, pickup, exclusiveEnd(pickup, returnOn)],
+    );
+    if (clash.rows[0]) throw staffError(vehicle.plate + " is booked on those days (" + clash.rows[0].reference + "). Choose another car.", 409);
+    const before = await invoiceSnapshot(client, parentId);
+    const count = await client.query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM bookings WHERE parent_id = $1`, [parentId]);
+    const reference = parent.reference + "-" + (count.rows[0].n + 2);
+    await client.query(
+      `INSERT INTO bookings (id, reference, vehicle_id, model_name, customer_name, email, phone, pickup_on, return_on,
+                             pickup_time, return_time, pickup_location, delivery_mode, delivery_summary, days, daily_rate,
+                             hire_total, insurance_total, total_due, status, source, staff_note, parent_id, amount_paid)
+       SELECT $2, $3, $4, $5, customer_name, email, phone, $6::date, $7::date, $8, $9, pickup_location, 'none',
+              'Replacement or extra car on ' || reference, $10, $11, $12, 0, 0, status, 'desk', $13, id, 0
+       FROM bookings WHERE id = $1`,
+      [
+        parentId,
+        crypto.randomUUID(),
+        reference,
+        vehicleId,
+        vehicle.model,
+        pickup,
+        returnOn,
+        pickTime,
+        retTime,
+        days,
+        days ? Math.round(charge / days) : 0,
+        charge,
+        (note ? note + " · " : "") + "Added by " + by.slice(0, 60),
+      ],
+    );
+    await client.query(`UPDATE bookings SET total_due = total_due + $2 WHERE id = $1`, [parentId, charge]);
+    await recordInvoiceRevision(client, parentId, before, by);
+    await client.query("COMMIT");
+    return { ok: true, reference };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+// Takes a replacement or extra car off a booking: the car is free again and its charge comes off the total.
+export async function removeExtraVehicle(extraId: string, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(extraId)) throw staffError("That car was not found on the booking.", 404);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const found = await client.query<{ parent_id: string | null; hire_total: number; status: string }>(
+      `SELECT parent_id::text, hire_total, status FROM bookings WHERE id = $1 FOR UPDATE`,
+      [extraId],
+    );
+    const row = found.rows[0];
+    if (!row || !row.parent_id || row.status === "cancelled") throw staffError("That car was not found on the booking.", 404);
+    await client.query(`SELECT 1 FROM bookings WHERE id = $1 FOR UPDATE`, [row.parent_id]);
+    const before = await invoiceSnapshot(client, row.parent_id);
+    await client.query(`UPDATE bookings SET status = 'cancelled', staff_note = staff_note || $2 WHERE id = $1`, [extraId, " · Removed by " + by.slice(0, 60)]);
+    await client.query(`UPDATE bookings SET total_due = GREATEST(0, total_due - $2) WHERE id = $1`, [row.parent_id, Number(row.hire_total)]);
+    await recordInvoiceRevision(client, row.parent_id, before, by);
+    await client.query("COMMIT");
+    return { ok: true };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
 }

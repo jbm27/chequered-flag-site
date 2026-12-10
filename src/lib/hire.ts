@@ -730,6 +730,8 @@ export type StaffBooking = {
   insurer?: InsurerDetails | null; // booked by an insurance company (e.g. a backup car); the customer is the driver
   hasAuthorisation?: boolean; // the company's authorisation (letter, email or LPO) is attached
   customerPin?: string; // an ordinary booking's company KRA PIN, printed on the invoice
+  extraVehicles?: ExtraVehicle[]; // replacement or extra cars used during the hire (one invoice for all)
+  parentId?: string; // desk calendar only: a replacement or extra car's bar, standing for its main booking
   invoiceNumber?: number | null; // the final invoice number, given when the car is collected (Customer log)
   invoiceDate?: string; // YYYY-MM-DD
   proformaNumber?: number | null; // the pro-forma invoice, numbered from 1000 when the vehicle is held
@@ -737,6 +739,23 @@ export type StaffBooking = {
   invoiceVersion?: number; // 1, then one more each time an edit changes what the invoice shows
   invoiceRevisedOn?: string; // YYYY-MM-DD of the latest version
   invoiceRevisions?: { version: number; at: string; by: string; changes: string }[];
+};
+
+// A replacement or extra car used during a hire (Homer, 10 Dec 2026), e.g. a saloon while the hired Prado is
+// repaired. charge: KSh for this car, already in the booking's total.
+export type ExtraVehicle = {
+  id: string;
+  vehicleId: string;
+  plate: string;
+  make: string;
+  model: string;
+  pickup: string;
+  returnOn: string;
+  pickTime: string;
+  retTime: string;
+  days: number;
+  charge: number;
+  note: string;
 };
 
 // Insurance company bookings (Homer, 8 Dec 2026). The company pays after the car is taken, usually within a month,

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { downloadPdf, loadPdfLogo } from "../lib/bookingPdf";
 import { buildInvoicePdf, invoiceFileName, invoiceFromBooking } from "../lib/invoicePdf";
 import { insurerAuthorised, invoiceDueDate, ksh, type StaffBooking } from "../lib/hire";
@@ -20,7 +20,11 @@ async function downloadIssued(body: { booking: StaffBooking; vehicleMake: string
 
 const link = "text-xs font-bold text-[#174ea6] underline disabled:opacity-50";
 
-// canEditNumber (Homer and James, in Customer log → All bookings): change the number before downloading.
+// Who may change invoice numbers (Homer, James and Joyce). Set once by the desk, so every invoice button offers
+// "Change invoice number" and "Change pro-forma number" (Homer, 10 Dec 2026: in case the system gets one wrong).
+export const InvoiceNumberEditing = createContext(false);
+
+// canEditNumber: change the number before downloading (also turned on for everyone in InvoiceNumberEditing).
 export function InvoiceButton({
   booking,
   onIssued,
@@ -32,8 +36,9 @@ export function InvoiceButton({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState<"" | "final" | "proforma">("");
   const [value, setValue] = useState("");
+  const canEdit = useContext(InvoiceNumberEditing) || canEditNumber;
 
   async function post(payload: Record<string, unknown>) {
     const response = await fetch("/api/hire/staff/invoices", {
@@ -64,7 +69,7 @@ export function InvoiceButton({
       {editing ? (
         <span className="flex flex-wrap items-center justify-end gap-1.5">
           <label className="text-xs font-bold text-[#595959]" htmlFor={"invNo-" + booking.id}>
-            Invoice #
+            {editing === "proforma" ? "Pro-forma #" : "Invoice #"}
           </label>
           <input
             id={"invNo-" + booking.id}
@@ -80,15 +85,21 @@ export function InvoiceButton({
             className="inline-flex min-h-[34px] cursor-pointer items-center whitespace-nowrap rounded-lg border border-[#202124] bg-[#202124] px-3 text-[13px] font-bold text-white disabled:opacity-60"
             onClick={() =>
               run(async () => {
+                if (editing === "proforma") {
+                  const issued = await downloadIssued(await post({ action: "setProforma", value }), "proforma");
+                  setEditing("");
+                  await onIssued("Pro-forma number for " + issued.reference + " is now #" + issued.proformaNumber + ".");
+                  return;
+                }
                 const issued = await downloadIssued(await post({ action: "setNumber", value }));
-                setEditing(false);
+                setEditing("");
                 await onIssued("Invoice number for " + issued.reference + " is now #" + issued.invoiceNumber + ".");
               })
             }
           >
             {busy ? "Saving…" : "Save & download"}
           </button>
-          <button type="button" className="text-xs font-bold underline" onClick={() => { setEditing(false); setError(""); }}>
+          <button type="button" className="text-xs font-bold underline" onClick={() => { setEditing(""); setError(""); }}>
             Cancel
           </button>
         </span>
@@ -150,7 +161,7 @@ export function InvoiceButton({
           Issue final invoice
         </button>
       ) : null}
-      {canEditNumber && !editing && (
+      {canEdit && !editing && (
         <button
           type="button"
           data-change-invoice-number
@@ -158,12 +169,26 @@ export function InvoiceButton({
           onClick={() => {
             setValue(booking.invoiceNumber ? String(booking.invoiceNumber) : "");
             setError("");
-            setEditing(true);
+            setEditing("final");
           }}
         >
-          {booking.invoiceNumber ? "Change number" : "Give it a number"}
+          {booking.invoiceNumber ? "Change invoice number" : "Give it a final number"}
         </button>
       )}
+      {canEdit && !editing && booking.proformaNumber ? (
+        <button
+          type="button"
+          data-change-proforma-number
+          className="text-xs font-bold text-[#174ea6] underline"
+          onClick={() => {
+            setValue(String(booking.proformaNumber));
+            setError("");
+            setEditing("proforma");
+          }}
+        >
+          Change pro-forma number
+        </button>
+      ) : null}
       <InvoiceVersions booking={booking} />
       {error && <span className="max-w-[260px] text-right text-xs font-bold text-[#a50e0e]">{error}</span>}
     </span>

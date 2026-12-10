@@ -24,7 +24,7 @@ import DeskPerformance from "./DeskPerformance";
 import { canCorrectReport, canManageCompanies, canManageDiscountCodes, canManageFleet, canSetInvoiceNumbers, canSeePerformance, canUseCalendarLink } from "../lib/access";
 import DeskDocuments from "./DeskDocuments";
 import WorkshopHistory from "./WorkshopHistory";
-import { VehicleInvoices } from "./DeskInvoices";
+import { InvoiceNumberEditing, VehicleInvoices } from "./DeskInvoices";
 import GateLog from "./GateLog";
 import DeskQuoteDelivery from "./DeskQuoteDelivery";
 
@@ -1062,6 +1062,7 @@ export default function HireDesk() {
   const collectedPct = paidTotal + awaitingTotal ? Math.round((paidTotal / (paidTotal + awaitingTotal)) * 100) : 0;
 
   return (
+    <InvoiceNumberEditing.Provider value={canSetInvoiceNumbers(signedIn)}>
     <div className="bg-[#f7f7f5] text-[15px] leading-normal text-[#171717]">
       <DeskHeader today={today}>
         <span className="text-sm text-[#595959]">Signed in as {signedIn}</span>
@@ -2757,6 +2758,7 @@ export default function HireDesk() {
       </div>
       {hover && <HoverCard hover={hover} booking={bookings.find((b) => b.id === hover.id) || null} fleetById={fleetById} today={today} />}
     </div>
+    </InvoiceNumberEditing.Provider>
   );
 }
 

@@ -10,6 +10,7 @@ import {
   issueInvoice,
   publicError,
   setInvoiceNumber,
+  setProformaNumber,
   setNextInvoiceNumber,
   staffFromToken,
 } from "../../../../../lib/db";
@@ -75,6 +76,14 @@ export async function POST(request: Request) {
         return NextResponse.json({ error: "Only Homer, James and Joyce can change invoice numbers." }, { status: 403 });
       }
       return NextResponse.json(await setInvoiceNumber(String(body.bookingId ?? ""), body.value, staff.username), {
+        headers: { "Cache-Control": "no-store" },
+      });
+    }
+    if (body.action === "setProforma") {
+      if (!canSetInvoiceNumbers(staff.username)) {
+        return NextResponse.json({ error: "Only Homer, James and Joyce can change pro-forma numbers." }, { status: 403 });
+      }
+      return NextResponse.json(await setProformaNumber(String(body.bookingId ?? ""), body.value, staff.username), {
         headers: { "Cache-Control": "no-store" },
       });
     }

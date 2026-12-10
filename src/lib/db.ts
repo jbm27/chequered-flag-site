@@ -3570,6 +3570,44 @@ export async function setInvoiceNumber(bookingId: string, raw: unknown, by: stri
   return { booking, vehicleMake: vehicle?.make || booking.model };
 }
 
+// Homer, James or Joyce correct a booking's pro-forma number (Homer, 10 Dec 2026: in case the system gets one
+// wrong). Pro-forma numbers stay unique; new ones carry on from the highest.
+export async function setProformaNumber(bookingId: string, raw: unknown, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That booking was not found.", 404);
+  const text = String(raw ?? "").trim().replace(/^(pf|pro-?\s?forma)?[\s#-]*/i, "");
+  if (!/^\d{1,9}$/.test(text) || Number(text) < 1) throw staffError("Enter the pro-forma number as a whole number, e.g. 1005.", 400);
+  const number = Number(text);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`SELECT pg_advisory_xact_lock(726001)`);
+    const found = await client.query<{ proforma_number: number | null }>(`SELECT proforma_number FROM bookings WHERE id = $1 AND parent_id IS NULL FOR UPDATE`, [bookingId]);
+    if (!found.rows[0]) throw staffError("That booking was not found.", 404);
+    if (found.rows[0].proforma_number !== number) {
+      const taken = await client.query<{ reference: string }>(`SELECT reference FROM bookings WHERE proforma_number = $1 AND id <> $2`, [number, bookingId]);
+      if (taken.rows[0]) throw staffError("Pro-forma #" + number + " is already used by " + taken.rows[0].reference + ".", 400);
+      await client.query(
+        `UPDATE bookings SET proforma_number = $2, proforma_date = COALESCE(proforma_date, $3::date),
+                staff_note = TRIM(BOTH ' ' FROM COALESCE(staff_note, '') || $4) WHERE id = $1`,
+        [bookingId, number, todayNairobi(), " Pro-forma number " + (found.rows[0].proforma_number ?? "none") + " → " + number + " by " + by.slice(0, 60) + "."],
+      );
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    if ((error as { code?: string }).code === "23505") throw staffError("Pro-forma #" + number + " is already used by another booking.", 400);
+    throw error;
+  } finally {
+    client.release();
+  }
+  const booking = (await listBookingById(bookingId))!;
+  const vehicle = booking.vehicleId ? vehicleById(booking.vehicleId) : null;
+  return { booking, vehicleMake: vehicle?.make || booking.model };
+}
+
 const INVOICE_REVISIONS_SQL = `(SELECT json_agg(json_build_object('version', r.version, 'at', r.changed_at, 'by', r.changed_by, 'changes', r.changes) ORDER BY r.version)
               FROM invoice_revisions r WHERE r.booking_id = bookings.id) AS invoice_revisions`;
 

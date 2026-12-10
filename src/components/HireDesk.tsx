@@ -25,6 +25,7 @@ import { canCorrectReport, canManageCompanies, canManageDiscountCodes, canManage
 import DeskDocuments from "./DeskDocuments";
 import WorkshopHistory from "./WorkshopHistory";
 import { InvoiceNumberEditing, VehicleInvoices } from "./DeskInvoices";
+import DeskSourceStats from "./DeskSourceStats";
 import GateLog from "./GateLog";
 import DeskQuoteDelivery from "./DeskQuoteDelivery";
 
@@ -2142,6 +2143,7 @@ export default function HireDesk() {
           </div>
           {open.table && (
             <>
+              <DeskSourceStats refreshKey={bookings.map((b) => b.id + b.status).join()} />
               <div className="mb-3.5 flex flex-wrap items-center gap-3">
                 <input
                   type="text"

@@ -3570,6 +3570,37 @@ export async function setInvoiceNumber(bookingId: string, raw: unknown, by: stri
   return { booking, vehicleMake: vehicle?.make || booking.model };
 }
 
+// How bookings were made (Homer, 10 Dec 2026): on the website or on the back end. Just a count to look at.
+// Counts bookings by the day they were made (Nairobi time); cancelled bookings and quote requests are left out.
+export type SourceStat = { period: "month" | "lastMonth" | "year" | "all"; website: number; desk: number };
+export async function bookingSourceStats(): Promise<SourceStat[]> {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const result = await db.query<{ period: SourceStat["period"]; website: string; desk: string }>(
+    `WITH b AS (
+       SELECT (created_at AT TIME ZONE 'Africa/Nairobi')::date AS made, source = 'desk' AS desk
+         FROM bookings WHERE parent_id IS NULL AND status IN ('pending', 'confirmed')
+     ), t AS (SELECT (now() AT TIME ZONE 'Africa/Nairobi')::date AS today)
+     SELECT p.period,
+            count(*) FILTER (WHERE NOT b.desk AND p.since <= b.made AND b.made < p.until) AS website,
+            count(*) FILTER (WHERE b.desk AND p.since <= b.made AND b.made < p.until) AS desk
+       FROM t CROSS JOIN LATERAL (VALUES
+              ('month', date_trunc('month', t.today)::date, (date_trunc('month', t.today) + interval '1 month')::date),
+              ('lastMonth', (date_trunc('month', t.today) - interval '1 month')::date, date_trunc('month', t.today)::date),
+              ('year', date_trunc('year', t.today)::date, (date_trunc('year', t.today) + interval '1 year')::date),
+              ('all', '1900-01-01'::date, '2999-01-01'::date)
+            ) AS p(period, since, until)
+       LEFT JOIN b ON true
+      GROUP BY p.period`,
+  );
+  const order: SourceStat["period"][] = ["month", "lastMonth", "year", "all"];
+  return order.map((period) => {
+    const row = result.rows.find((r) => r.period === period);
+    return { period, website: Number(row?.website || 0), desk: Number(row?.desk || 0) };
+  });
+}
+
 // Homer, James or Joyce correct a booking's pro-forma number (Homer, 10 Dec 2026: in case the system gets one
 // wrong). Pro-forma numbers stay unique; new ones carry on from the highest.
 export async function setProformaNumber(bookingId: string, raw: unknown, by: string) {

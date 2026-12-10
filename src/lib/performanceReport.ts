@@ -12,6 +12,7 @@ import {
   MONTHS,
   UTILISATION_TARGET,
   group,
+  invoiceStats,
   monthStats,
   type MonthStats,
   type PerfVehicle,
@@ -226,6 +227,37 @@ function monthBlock(data: YearData, s: MonthStats, workshop?: WorkshopDays): Blo
   };
 }
 
+// Earned (the income above) next to invoiced (Homer, 10 Dec 2026), so the report can be matched to the accounts.
+function billingSection(data: YearData, stats: MonthStats[], sample: boolean): Section[] {
+  if (sample || !data.invoicingStart) return [];
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const rows = stats.map((s) => {
+    const from = data.year + "-" + pad(s.month + 1) + "-01";
+    const to = data.year + "-" + pad(s.month + 1) + "-" + pad(s.dim);
+    const b = invoiceStats({ [data.year]: data }, from, to);
+    return [
+      monthTitle(s, data.year),
+      ksh(s.income),
+      b ? ksh(b.invoiced) : "–",
+      b ? ksh(b.unbilled) : "–",
+      b ? int(b.unbilledDays) : "–",
+      int(s.insuranceDays),
+      ksh(s.insuranceIncome),
+    ] as Cell[];
+  });
+  return [
+    {
+      heading: "Earned and invoiced",
+      note:
+        "Earned counts each day a car is out. Invoiced counts the final invoice date, as the accounts do; insurance companies are invoiced when the car comes back, so a hire over a month end is earned in both months but invoiced in the second. Earned, not invoiced yet is at the month end (or today). All net of VAT, without delivery charges.",
+      table: {
+        columns: ["Month", "Earned", "Invoiced", "Earned, not invoiced yet", "Days not invoiced", "Insurance days", "Insurance earned"],
+        rows,
+      },
+    },
+  ];
+}
+
 export function buildReport(data: YearData, months: number[], sample: boolean, workshop?: WorkshopDays): Report {
   const stats = months
     .slice()
@@ -299,6 +331,7 @@ export function buildReport(data: YearData, months: number[], sample: boolean, w
             ]] : undefined,
           },
         },
+        ...billingSection(data, stats, sample),
       ],
     });
   }

@@ -147,7 +147,14 @@ export function InvoiceButton({
           data-issue-final
           className={link}
           onClick={() => {
-            if (!window.confirm("Issue the final invoice? Do this once the car has been collected. (Logging it going out at the gate does this too.)")) return;
+            if (
+              !window.confirm(
+                booking.insurer
+                  ? "Issue the final invoice to the insurance company? Do this once the car is back. (Logging it back in at the gate does this too.)"
+                  : "Issue the final invoice? Do this once the car has been collected. (Logging it going out at the gate does this too.)",
+              )
+            )
+              return;
             run(async () => {
               const issued = await downloadIssued(await post({ action: "issue", kind: "final" }));
               await onIssued(
@@ -324,7 +331,7 @@ export function InvoiceNumbers({ canSet, refresh }: { canSet: boolean; refresh: 
             ? "…"
             : settings.next
               ? "the next invoice will be #" + settings.next + (settings.lastIssued ? " (last given #" + settings.lastIssued + ")" : "") +
-                ". A booking gets the next final invoice number when the car is collected (logged going out at the gate, or Issue final invoice). Pro-forma invoices have their own numbers from 1000, given when the vehicle is held."
+                ". A booking gets the next final invoice number when the car is collected (logged going out at the gate, or Issue final invoice). An insurance company booking gets it when its cars are back (logged in at the gate). Pro-forma invoices have their own numbers from 1000, given when the vehicle is held."
               : "not set yet. Final invoices download as a DRAFT (no number) until the starting number is set. Pro-forma invoices have their own numbers from 1000."}
         </span>
         {canSet && !editing && (

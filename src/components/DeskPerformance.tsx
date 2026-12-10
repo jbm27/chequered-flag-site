@@ -14,6 +14,7 @@ import {
   sampleYear,
   type WorkshopDays,
   type YearData,
+  invoiceStats,
 } from "../lib/performance";
 import { buildReport, downloadBytes, reportDocx, reportFileName, reportPdf, reportXlsx } from "../lib/performanceReport";
 import { loadPdfLogo } from "../lib/bookingPdf";
@@ -327,6 +328,8 @@ export default function DeskPerformance({ today, canCorrect = false }: { today: 
   const shown = shownYears[year] && shownYears[year].year === year ? shownYears[year] : null;
   const months = useMemo(() => (shown ? MONTHS.map((_, m) => monthStats(shown, m)) : []), [shown]);
   const stats = tooLong ? null : periodStats(shownYears, from, to);
+  // Invoiced, and earned but not invoiced yet: real bookings only (not the sample figures).
+  const billing = tooLong || sample ? null : invoiceStats(years, from, to);
   // Booked ahead: all held or paid hires after today (paid or not yet). Real bookings only, so 0 with sample figures.
   const bookedAhead = (!sample && Object.values(years).find((y) => y.bookedAhead)?.bookedAhead) || { income: 0, days: 0, last: null };
 
@@ -629,6 +632,35 @@ export default function DeskPerformance({ today, canCorrect = false }: { today: 
                 (bookedAhead.last ? ", to " + formatDayShort(bookedAhead.last) : "") +
                 ". Not in the income yet"
               : "No hires booked after today"
+          }
+        />
+        <Tile
+          label="Invoiced, net of VAT"
+          value={billing ? ksh(Math.round(billing.invoiced)) : "–"}
+          note={
+            !billing
+              ? sample
+                ? "Real bookings only"
+                : "Loading…"
+              : billing.invoicingStart
+                ? "By final invoice date, like the accounts. Insurance companies are invoiced when the car is back"
+                : "Starts once final invoices have numbers"
+          }
+        />
+        <Tile
+          label="Earned, not invoiced yet"
+          value={billing ? ksh(Math.round(billing.unbilled)) : "–"}
+          note={
+            !billing
+              ? undefined
+              : billing.unbilledDays
+                ? billing.unbilledDays.toLocaleString("en-US") +
+                  (billing.unbilledDays === 1 ? " hire day" : " hire days") +
+                  " to " +
+                  formatDayShort(billing.asOf) +
+                  " with no final invoice yet" +
+                  (billing.unbilledInsurance ? " (" + ksh(Math.round(billing.unbilledInsurance)) + " insurance)" : "")
+                : "Every hire day to " + formatDayShort(billing.asOf) + " is invoiced"
           }
         />
         <Tile label="Hire days" value={stats.hireDays.toLocaleString("en-US")} note={"Across " + fleet + " vehicles"} />

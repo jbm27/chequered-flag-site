@@ -19,7 +19,58 @@ export type YearData = {
   corrections?: ReportCorrection[];
   // Day indexes (as in days) each vehicle was out on an insurance company booking (Homer, 10 Dec 2026).
   insurance?: Record<string, number[]>;
+  ledger?: LedgerRow[];
+  invoicingStart?: string | null;
 };
+
+// One held or paid hire, for Invoiced / Earned, not invoiced yet. to is the day after the last hire day.
+export type LedgerRow = { id: string; from: string; to: string; perDay: number; amount: number; invoiceDate: string | null; insurance: boolean };
+
+// Invoiced in a period, and earned but not invoiced yet at its end (Homer, 10 Dec 2026). Performance counts income
+// on each day a car is out; the accounts count it when the invoice is raised, and insurance companies are invoiced
+// when the car comes back, so a hire over a month end is in different months. These two figures explain the gap.
+// Both use the hire and waiver charges after any discount, net of VAT, like the income (delivery is left out).
+export type InvoiceStats = {
+  invoiced: number;
+  invoicedCount: number;
+  unbilled: number;
+  unbilledDays: number;
+  unbilledCount: number;
+  unbilledInsurance: number;
+  asOf: string; // the period's end, or today if sooner
+  invoicingStart: string | null;
+};
+
+export function invoiceStats(byYear: Record<number, YearData>, from: string, to: string): InvoiceStats | null {
+  const years = Array.from(new Set(datesInPeriod(from, to).map((iso) => Number(iso.slice(0, 4)))));
+  if (!years.length || years.some((year) => !byYear[year])) return null;
+  const today = years.map((year) => byYear[year].today).sort().at(-1) || to;
+  const asOf = to < today ? to : today;
+  const rows = new Map<string, LedgerRow>();
+  let invoicingStart: string | null = null;
+  for (const year of years) {
+    for (const row of byYear[year].ledger || []) rows.set(row.id, row);
+    invoicingStart = invoicingStart || byYear[year].invoicingStart || null;
+  }
+  const result: InvoiceStats = { invoiced: 0, invoicedCount: 0, unbilled: 0, unbilledDays: 0, unbilledCount: 0, unbilledInsurance: 0, asOf, invoicingStart };
+  const counted = new Set<string>();
+  rows.forEach((row) => {
+    if (row.invoiceDate && row.invoiceDate >= from && row.invoiceDate <= to) {
+      result.invoiced += row.amount;
+      result.invoicedCount += 1;
+    }
+    if (row.invoiceDate && row.invoiceDate <= asOf) return;
+    let days = 0;
+    for (let d = row.from; d < row.to && d <= asOf; d = addDays(d, 1)) days += 1;
+    if (!days) return;
+    result.unbilled += row.perDay * days;
+    result.unbilledDays += days;
+    if (row.insurance) result.unbilledInsurance += row.perDay * days;
+    counted.add(row.id);
+  });
+  result.unbilledCount = counted.size;
+  return result;
+}
 
 // The accountant's corrections (Performance → Accountant's sheet). Already applied to days on the server, except ws.
 export type ReportCorrection = {

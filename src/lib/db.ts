@@ -2655,7 +2655,13 @@ export type PerformanceYear = {
   corrections: ReportCorrection[];
   // insurance[vehicleId] = the day indexes (as in days) the vehicle was out on an insurance company booking
   insurance: Record<string, number[]>;
+  // For "Invoiced" and "Earned, not invoiced yet" (Homer, 10 Dec 2026): every held or paid hire that touches this
+  // year, with its income per day (net of VAT, as in days) and its final invoice date (a replacement car has its
+  // main booking's). invoicingStart is the first final invoice date; hires back before then are left out.
+  ledger: LedgerRow[];
+  invoicingStart: string | null;
 };
+export type LedgerRow = { id: string; from: string; to: string; perDay: number; amount: number; invoiceDate: string | null; insurance: boolean };
 
 export type ReportCorrection = {
   vehicleId: string;
@@ -2797,6 +2803,36 @@ export async function performanceYear(year: number): Promise<PerformanceYear> {
     }
   }
   bookedAhead.income = Math.round(bookedAhead.income);
+  const startRow = await db.query<{ d: string | null }>(`SELECT MIN(invoice_date)::text AS d FROM bookings WHERE invoice_date IS NOT NULL`);
+  const invoicingStart = startRow.rows[0]?.d || null;
+  const ledgerRows = invoicingStart
+    ? await db.query<{ id: string; pickup_on: string; return_on: string; days: number; hire_total: number; insurance_total: number; discount: number; invoice_date: string | null; insurance_job: boolean }>(
+        `SELECT * FROM (
+           SELECT b.id::text, b.pickup_on::text, b.return_on::text, b.days, b.hire_total, b.insurance_total, b.discount,
+                  (CASE WHEN b.parent_id IS NULL THEN b.invoice_date ELSE p.invoice_date END)::text AS invoice_date,
+                  (COALESCE(b.insurer, p.insurer) IS NOT NULL AND COALESCE(b.insurer, p.insurer) <> 'null'::jsonb) AS insurance_job
+             FROM bookings b LEFT JOIN bookings p ON p.id = b.parent_id
+            WHERE b.status IN ('pending', 'confirmed') AND b.vehicle_id IS NOT NULL
+         ) r
+         -- Hires back before final invoices were numbered, with no number, are left out (invoiced before the system).
+         WHERE (r.invoice_date IS NOT NULL OR r.return_on::date >= $3::date) AND (
+               r.invoice_date::date BETWEEN $1::date AND $2::date
+            OR (r.pickup_on::date <= $2::date AND (r.invoice_date IS NULL OR r.invoice_date::date >= $1::date)))`,
+        [first, last, invoicingStart],
+      )
+    : { rows: [] };
+  const ledger: LedgerRow[] = ledgerRows.rows.map((row) => {
+    const amount = Math.max(0, Number(row.hire_total) + Number(row.insurance_total) - Number(row.discount || 0)) / 1.16;
+    return {
+      id: row.id,
+      from: row.pickup_on,
+      to: exclusiveEnd(row.pickup_on, row.return_on),
+      perDay: amount / Math.max(1, Number(row.days)),
+      amount: Math.round(amount * 100) / 100,
+      invoiceDate: row.invoice_date,
+      insurance: row.insurance_job,
+    };
+  });
   return {
     year,
     today,
@@ -2810,6 +2846,8 @@ export async function performanceYear(year: number): Promise<PerformanceYear> {
       km: records[vehicle.id]?.km ?? null,
     })),
     days,
+    ledger,
+    invoicingStart,
     // Only days still counted as out after the accountant's corrections.
     insurance: Object.fromEntries(
       Object.entries(insuranceDays).map(([id, set]) => [id, Array.from(set).filter((i) => days[id]?.[i] !== null && days[id]?.[i] !== undefined).sort((a, b) => a - b)]),
@@ -2999,7 +3037,9 @@ export async function saveVehicleJob(
     );
     odometer = (updated.rowCount || 0) > 0;
   }
-  if (kmOut !== null && row.vehicle_id === vehicleId) await issueFinalOnCollection(bookingId);
+  // The final invoice number: when the car is collected, or for an insurance company booking when the cars come
+  // back (Homer, 10 Dec 2026: insurers are invoiced on return).
+  if (kmOut !== null || kmIn !== null) await issueFinalWhenDue(bookingId, kmIn !== null);
   return { ok: true, reference: row.reference, odometer: odometer ? newest : null };
 }
 
@@ -3488,23 +3528,40 @@ async function assignProformaNumber(client: PoolClient, bookingId: string): Prom
   return number;
 }
 
-// The car has been collected (logged going out at the gate or in Past jobs): the booking gets its final invoice
-// number, if the starting number is set and it has none yet.
-async function issueFinalOnCollection(bookingId: string) {
+// A car on the booking was logged at the gate or in Past jobs. The booking gets its final invoice number (if the
+// starting number is set and it has none yet):
+// - a normal booking: when its car is collected (mileage out);
+// - an insurance company booking: when its cars are back (mileage in, and no car on the booking still out).
+async function issueFinalWhenDue(bookingId: string, returned: boolean) {
   const db = pool();
   if (!db) return;
   const client = await db.connect();
   try {
     await client.query("BEGIN");
-    // A replacement car going out belongs to its main booking, which has the invoice.
+    // A replacement car belongs to its main booking, which has the invoice.
     const main = await client.query<{ id: string }>(`SELECT COALESCE(parent_id, id)::text AS id FROM bookings WHERE id = $1`, [bookingId]);
     const id = main.rows[0]?.id || bookingId;
-    await client.query(`SELECT 1 FROM bookings WHERE id = $1 FOR UPDATE`, [id]);
+    const locked = await client.query<{ insurance: boolean }>(
+      `SELECT (insurer IS NOT NULL AND insurer <> 'null'::jsonb) AS insurance FROM bookings WHERE id = $1 FOR UPDATE`,
+      [id],
+    );
+    if (locked.rows[0]?.insurance) {
+      const stillOut = await client.query(
+        `SELECT 1 FROM vehicle_job_logs l JOIN bookings b ON b.id = l.booking_id
+          WHERE (b.id = $1 OR b.parent_id = $1) AND b.status <> 'cancelled' AND l.km_out IS NOT NULL AND l.km_in IS NULL
+          LIMIT 1`,
+        [id],
+      );
+      if (!returned || stillOut.rows.length) {
+        await client.query("COMMIT");
+        return;
+      }
+    }
     await assignInvoiceNumber(client, id);
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
-    console.error("Final invoice number on collection failed", error);
+    console.error("Final invoice number failed", error);
   } finally {
     client.release();
   }

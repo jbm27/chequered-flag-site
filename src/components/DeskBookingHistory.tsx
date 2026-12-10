@@ -21,7 +21,13 @@ const STATUS: Record<string, { label: string; cls: string }> = {
   cancelled: { label: "Closed", cls: "border-[#dadce0] bg-[#f1f3f4] text-[#3c4043]" },
 };
 
-export default function DeskBookingHistory({ onChanged }: { onChanged?: (message: string) => void | Promise<void> }) {
+export default function DeskBookingHistory({
+  onChanged,
+  canEditNumber = false,
+}: {
+  onChanged?: (message: string) => void | Promise<void>;
+  canEditNumber?: boolean;
+}) {
   const [query, setQuery] = useState("");
   const [list, setList] = useState<StaffBooking[]>([]);
   const [total, setTotal] = useState(0);
@@ -99,7 +105,7 @@ export default function DeskBookingHistory({ onChanged }: { onChanged?: (message
                     <span className={"inline-block whitespace-nowrap rounded-[10px] border px-2 py-0.5 font-bold " + status.cls}>{status.label}</span>
                   </div>
                 </div>
-                <InvoiceButton booking={b} onIssued={async (message) => { await onChanged?.(message); await load(query.trim(), 0); }} />
+                <InvoiceButton booking={b} canEditNumber={canEditNumber} onIssued={async (message) => { await onChanged?.(message); await load(query.trim(), 0); }} />
               </div>
             </li>
           );

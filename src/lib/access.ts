@@ -42,7 +42,7 @@ export function canSetInvoiceNumbers(username: string | null | undefined) {
 
 // The accountant's sheet (Performance → Joyce's corrections): Joyce, Homer and James can correct the figures
 // (9 Dec 2026). Checked on the server.
-export const CORRECTION_USERS = ["joyce.wanjiru", "homer.johnstone", "james.boyd.moss"];
+export const CORRECTION_USERS = ["joyce.wanjiru", "james.boyd.moss"];
 
 export function canCorrectReport(username: string | null | undefined) {
   return Boolean(username) && CORRECTION_USERS.includes(String(username).trim().toLowerCase());

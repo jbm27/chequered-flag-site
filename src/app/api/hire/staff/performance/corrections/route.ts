@@ -9,7 +9,7 @@ export const dynamic = "force-dynamic";
 const COOKIE = "cf_hire_session";
 
 // The accountant's sheet: POST {vehicleId, day, status ("in" | "out" | "ws" | ""), income, comment} saves one
-// correction to the performance figures (all empty clears it). Joyce, Homer and James only (lib/access.ts).
+// correction to the performance figures (all empty clears it). Joyce and James only (lib/access.ts).
 export async function POST(request: Request) {
   if (!databaseConfigured()) return NextResponse.json({ error: "Bookings are not connected yet." }, { status: 503 });
   let body: Record<string, unknown>;
@@ -22,7 +22,7 @@ export async function POST(request: Request) {
     const staff = await staffFromToken(cookies().get(COOKIE)?.value);
     if (!staff) return NextResponse.json({ error: "Sign in to the hire desk." }, { status: 401 });
     if (!canCorrectReport(staff.username)) {
-      return NextResponse.json({ error: "Only Joyce, Homer and James can correct the figures." }, { status: 403 });
+      return NextResponse.json({ error: "Only Joyce and James can correct the figures." }, { status: 403 });
     }
     return NextResponse.json(await saveReportCorrection(body, staff.username), { headers: { "Cache-Control": "no-store" } });
   } catch (error) {

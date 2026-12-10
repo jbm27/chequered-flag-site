@@ -309,7 +309,7 @@ export default function DeskCustomers({
       <InvoiceNumbers canSet={canSetInvoiceNumbers} refresh={bookings.map((b) => b.invoiceNumber || "").join(",")} />
       <InvoiceSearch />
       {tab === "history" ? (
-        <DeskBookingHistory onChanged={onChanged} />
+        <DeskBookingHistory onChanged={onChanged} canEditNumber={canSetInvoiceNumbers} />
       ) : tab === "insurance" ? (
         <InsuranceBookings bookings={bookings} today={today} onOpenBooking={onOpenBooking} onChanged={onChanged} />
       ) : (

@@ -9,6 +9,7 @@ import {
   invoicesForVehicle,
   issueInvoice,
   publicError,
+  setInvoiceNumber,
   setNextInvoiceNumber,
   staffFromToken,
 } from "../../../../../lib/db";
@@ -21,6 +22,7 @@ const COOKIE = "cf_hire_session";
 // Invoices (desk → Customer log). GET: the next invoice number; GET ?vehicle=<id>: that vehicle's invoices. POST {action: "issue", bookingId}: gives the booking
 // its invoice number if it has none, and returns what the invoice needs. POST {action: "setNext", value}: Homer or
 // James set the next invoice number.
+// POST {action: "setNumber", bookingId, value}: Homer or James change one booking's invoice number.
 async function requireStaff() {
   const staff = await staffFromToken(cookies().get(COOKIE)?.value);
   if (!staff) {
@@ -67,6 +69,14 @@ export async function POST(request: Request) {
         return NextResponse.json({ error: "Only Homer and James can set invoice numbers." }, { status: 403 });
       }
       return NextResponse.json(await setNextInvoiceNumber(body.value, staff.username), { headers: { "Cache-Control": "no-store" } });
+    }
+    if (body.action === "setNumber") {
+      if (!canSetInvoiceNumbers(staff.username)) {
+        return NextResponse.json({ error: "Only Homer and James can change invoice numbers." }, { status: 403 });
+      }
+      return NextResponse.json(await setInvoiceNumber(String(body.bookingId ?? ""), body.value, staff.username), {
+        headers: { "Cache-Control": "no-store" },
+      });
     }
     if (body.action === "issue") {
       return NextResponse.json(await issueInvoice(String(body.bookingId ?? "")), { headers: { "Cache-Control": "no-store" } });

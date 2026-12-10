@@ -10,44 +10,118 @@ import { insurerAuthorised, invoiceDueDate, ksh, type StaffBooking } from "../li
 
 const btn = "inline-flex min-h-[34px] cursor-pointer items-center whitespace-nowrap rounded-lg border border-[#dadce0] bg-white px-3 text-[13px] font-bold disabled:opacity-60";
 
-export function InvoiceButton({ booking, onIssued }: { booking: StaffBooking; onIssued: (message: string) => void | Promise<void> }) {
+async function downloadIssued(body: { booking: StaffBooking; vehicleMake: string }) {
+  const issued = body.booking;
+  const logo = await loadPdfLogo();
+  downloadPdf(buildInvoicePdf(invoiceFromBooking(issued, body.vehicleMake, logo)), invoiceFileName(issued.invoiceNumber || 0, issued.reference));
+  return issued;
+}
+
+// canEditNumber (Homer and James, in Customer log → All bookings): change the number before downloading.
+export function InvoiceButton({
+  booking,
+  onIssued,
+  canEditNumber = false,
+}: {
+  booking: StaffBooking;
+  onIssued: (message: string) => void | Promise<void>;
+  canEditNumber?: boolean;
+}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState("");
+
+  async function post(payload: Record<string, unknown>) {
+    const response = await fetch("/api/hire/staff/invoices", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, bookingId: booking.id }),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error || "The invoice could not be made.");
+    return body;
+  }
+
+  async function run(work: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    try {
+      await work();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "The invoice could not be made.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   // Any hire can be downloaded: with its number, or as a DRAFT until it has one.
   return (
     <span className="inline-grid justify-items-end gap-1">
-      <button
-        type="button"
-        disabled={busy}
-        onClick={async () => {
-          setBusy(true);
-          setError("");
-          try {
-            const response = await fetch("/api/hire/staff/invoices", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ action: "issue", bookingId: booking.id }),
-            });
-            const body = await response.json();
-            if (!response.ok) throw new Error(body.error || "The invoice could not be made.");
-            const issued = body.booking as StaffBooking;
-            const logo = await loadPdfLogo();
-            downloadPdf(buildInvoicePdf(invoiceFromBooking(issued, body.vehicleMake, logo)), invoiceFileName(issued.invoiceNumber || 0, issued.reference));
-            if (!booking.invoiceNumber && issued.invoiceNumber) await onIssued("Invoice #" + issued.invoiceNumber + " made for " + issued.reference + ".");
-          } catch (err) {
-            setError(err instanceof Error ? err.message : "The invoice could not be made.");
-          } finally {
-            setBusy(false);
+      {editing ? (
+        <span className="flex flex-wrap items-center justify-end gap-1.5">
+          <label className="text-xs font-bold text-[#595959]" htmlFor={"invNo-" + booking.id}>
+            Invoice #
+          </label>
+          <input
+            id={"invNo-" + booking.id}
+            data-invoice-number-input
+            inputMode="numeric"
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            className="h-[34px] w-[100px] rounded-lg border border-[#dadce0] px-2 text-[13px]"
+          />
+          <button
+            type="button"
+            disabled={busy}
+            className="inline-flex min-h-[34px] cursor-pointer items-center whitespace-nowrap rounded-lg border border-[#202124] bg-[#202124] px-3 text-[13px] font-bold text-white disabled:opacity-60"
+            onClick={() =>
+              run(async () => {
+                const issued = await downloadIssued(await post({ action: "setNumber", value }));
+                setEditing(false);
+                await onIssued("Invoice number for " + issued.reference + " is now #" + issued.invoiceNumber + ".");
+              })
+            }
+          >
+            {busy ? "Saving…" : "Save & download"}
+          </button>
+          <button type="button" className="text-xs font-bold underline" onClick={() => { setEditing(false); setError(""); }}>
+            Cancel
+          </button>
+        </span>
+      ) : (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() =>
+            run(async () => {
+              const issued = await downloadIssued(await post({ action: "issue" }));
+              if (!booking.invoiceNumber && issued.invoiceNumber) await onIssued("Invoice #" + issued.invoiceNumber + " made for " + issued.reference + ".");
+            })
           }
-        }}
-        className={btn}
-      >
-        {busy
-          ? "Making…"
-          : booking.invoiceNumber
-            ? "Invoice #" + booking.invoiceNumber + ((booking.invoiceVersion || 1) > 1 ? " v" + booking.invoiceVersion : "") + " ↓"
-            : "Download invoice"}
-      </button>
+          className={btn}
+        >
+          {busy
+            ? "Making…"
+            : booking.invoiceNumber
+              ? "Invoice #" + booking.invoiceNumber + ((booking.invoiceVersion || 1) > 1 ? " v" + booking.invoiceVersion : "") + " ↓"
+              : "Download invoice"}
+        </button>
+      )}
+      {canEditNumber && !editing && (
+        <button
+          type="button"
+          data-change-invoice-number
+          className="text-xs font-bold text-[#174ea6] underline"
+          onClick={() => {
+            setValue(booking.invoiceNumber ? String(booking.invoiceNumber) : "");
+            setError("");
+            setEditing(true);
+          }}
+        >
+          {booking.invoiceNumber ? "Change number" : "Give it a number"}
+        </button>
+      )}
       <InvoiceVersions booking={booking} />
       {error && <span className="max-w-[260px] text-right text-xs font-bold text-[#a50e0e]">{error}</span>}
     </span>

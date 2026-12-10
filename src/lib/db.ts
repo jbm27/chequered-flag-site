@@ -3417,6 +3417,47 @@ export async function issueInvoice(bookingId: string) {
   return { booking, vehicleMake: vehicle?.make || booking.model };
 }
 
+// Homer or James change (or give) a booking's invoice number by hand, e.g. to match an invoice already sent.
+// The counter for new invoices is not changed; it already skips numbers that are taken.
+export async function setInvoiceNumber(bookingId: string, raw: unknown, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That booking was not found.", 404);
+  const text = String(raw ?? "").trim().replace(/^#/, "");
+  if (!/^\d{1,9}$/.test(text) || Number(text) < 1) throw staffError("Enter the invoice number as a whole number, e.g. 23150.", 400);
+  const number = Number(text);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const before = await invoiceSnapshot(client, bookingId);
+    if (!before) throw staffError("That booking was not found.", 404);
+    if (before.invoice_number !== number) {
+      const taken = await client.query<{ reference: string }>(
+        `SELECT reference FROM bookings WHERE invoice_number = $1 AND id <> $2`,
+        [number, bookingId],
+      );
+      if (taken.rows[0]) throw staffError("Invoice #" + number + " is already used by " + taken.rows[0].reference + ".", 400);
+      await client.query(`UPDATE bookings SET invoice_number = $2, invoice_date = COALESCE(invoice_date, $3::date) WHERE id = $1`, [
+        bookingId,
+        number,
+        todayNairobi(),
+      ]);
+      await recordInvoiceRevision(client, bookingId, before, by);
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    if ((error as { code?: string }).code === "23505") throw staffError("Invoice #" + number + " is already used by another booking.", 400);
+    throw error;
+  } finally {
+    client.release();
+  }
+  const booking = (await listBookingById(bookingId))!;
+  const vehicle = booking.vehicleId ? vehicleById(booking.vehicleId) : null;
+  return { booking, vehicleMake: vehicle?.make || booking.model };
+}
+
 const INVOICE_REVISIONS_SQL = `(SELECT json_agg(json_build_object('version', r.version, 'at', r.changed_at, 'by', r.changed_by, 'changes', r.changes) ORDER BY r.version)
               FROM invoice_revisions r WHERE r.booking_id = bookings.id) AS invoice_revisions`;
 
@@ -3476,6 +3517,9 @@ export function invoiceChanges(before: InvoiceSnapshot, after: InvoiceSnapshot):
   if (before.vehicle_id !== after.vehicle_id) {
     const plate = (vid: string | null) => (vid ? vehicleById(vid)?.plate || vid : "none");
     changes.push("Vehicle " + plate(before.vehicle_id) + " → " + plate(after.vehicle_id));
+  }
+  if (before.invoice_number !== null && after.invoice_number !== null && before.invoice_number !== after.invoice_number) {
+    changes.push("Invoice number #" + before.invoice_number + " → #" + after.invoice_number);
   }
   if (before.customer_name !== after.customer_name) changes.push("Driver " + before.customer_name + " → " + after.customer_name);
   const money: [keyof InvoiceSnapshot, string][] = [

@@ -10,6 +10,9 @@ import type { DirectoryEntry } from "./DeskInsurerFields";
 
 const btn = "inline-flex min-h-[36px] cursor-pointer items-center rounded-lg border border-[#dadce0] bg-white px-3 text-[13px] font-bold disabled:opacity-50";
 
+const blankForm = { name: "", insurer: false, kraPin: "", contactName: "", phone: "", email: "", address: "", paymentDays: "" };
+const input = "h-10 w-full rounded-lg border border-[#c8c8c8] bg-white px-3 text-sm";
+
 export default function DeskCompanies({ canManage }: { canManage: boolean }) {
   const [list, setList] = useState<DirectoryEntry[] | null>(null);
   const [q, setQ] = useState("");
@@ -17,6 +20,8 @@ export default function DeskCompanies({ canManage }: { canManage: boolean }) {
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [form, setForm] = useState(blankForm);
 
   async function load() {
     try {
@@ -63,6 +68,38 @@ export default function DeskCompanies({ canManage }: { canManage: boolean }) {
     }
   }
 
+  async function addCompany() {
+    setError("");
+    setNotice("");
+    setBusy(true);
+    try {
+      const { company } = await post({ action: "add", ...form });
+      setList((current) => [company, ...(current || [])]);
+      setNotice(company.name + " added" + (company.insurer ? " to the insurance company list." : " to the list."));
+      setForm(blankForm);
+      setAdding(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "That could not be saved.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const text = (key: Exclude<keyof typeof blankForm, "insurer">, label: string, extra: { placeholder?: string; type?: string; inputMode?: "numeric" | "tel" | "email" } = {}) => (
+    <label className="grid gap-1 text-[13px] font-bold">
+      {label}
+      <input
+        id={"co-" + key}
+        type={extra.type || "text"}
+        inputMode={extra.inputMode}
+        placeholder={extra.placeholder}
+        value={form[key]}
+        onChange={(e) => setForm({ ...form, [key]: key === "kraPin" ? e.target.value.toUpperCase() : e.target.value })}
+        className={input + " font-normal"}
+      />
+    </label>
+  );
+
   const words = q.toLowerCase().split(/\s+/).filter(Boolean);
   const shown = (list || []).filter(
     (c) =>
@@ -96,6 +133,52 @@ export default function DeskCompanies({ canManage }: { canManage: boolean }) {
           {busy && <p className="mt-1 text-[13px]">Uploading…</p>}
         </div>
       )}
+      {canManage && (
+        <div className="mb-3.5">
+          {!adding ? (
+            <button type="button" data-add-company className={btn} onClick={() => { setAdding(true); setError(""); }}>
+              + Add a company by hand
+            </button>
+          ) : (
+            <form
+              data-add-company-form
+              className="rounded-lg border border-[#e5e5e5] bg-[#fafaf8] p-3.5"
+              onSubmit={(e) => {
+                e.preventDefault();
+                addCompany();
+              }}
+            >
+              <strong className="text-sm">Add a company</strong>
+              <div className="mt-2 grid gap-2.5 sm:grid-cols-2">
+                {text("name", "Company name *", { placeholder: "e.g. Britam General Insurance" })}
+                {text("kraPin", "KRA PIN (optional)", { placeholder: "e.g. P051234567C" })}
+                {text("contactName", "Contact person (optional)")}
+                {text("phone", "Phone (optional)", { inputMode: "tel" })}
+                {text("email", "Email (optional)", { type: "email", inputMode: "email" })}
+                {text("address", "Address (optional)", { placeholder: "e.g. P.O Box 123, Nairobi" })}
+                {form.insurer && text("paymentDays", "Days to pay the invoice (optional)", { inputMode: "numeric" })}
+              </div>
+              <label className="mt-2.5 flex items-center gap-2 text-sm font-bold">
+                <input id="co-insurer" type="checkbox" checked={form.insurer} onChange={(e) => setForm({ ...form, insurer: e.target.checked })} className="h-4 w-4" />
+                This is an insurance company
+              </label>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  type="submit"
+                  data-save-company
+                  disabled={busy}
+                  className="inline-flex min-h-[36px] cursor-pointer items-center rounded-lg border border-[#202124] bg-[#202124] px-4 text-[13px] font-bold text-white disabled:opacity-60"
+                >
+                  {busy ? "Saving…" : "Add company"}
+                </button>
+                <button type="button" className={btn} onClick={() => { setAdding(false); setForm(blankForm); setError(""); }}>
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
       {notice && (
         <p role="status" data-companies-notice className="mb-3 rounded-lg border border-[#81c995] bg-[#ceead6] px-3 py-2 text-sm font-bold text-[#0d5a2a]">
           {notice}
@@ -120,7 +203,7 @@ export default function DeskCompanies({ canManage }: { canManage: boolean }) {
           {list ? shown.length + " of " + list.length : "Loading…"}
         </span>
       </div>
-      {list && !list.length && <p className="text-sm text-[#595959]">The list is empty. {canManage ? "Upload the company list above." : "Homer, James or Joyce can upload it."}</p>}
+      {list && !list.length && <p className="text-sm text-[#595959]">The list is empty. {canManage ? "Upload the company list or add a company above." : "Homer, James or Joyce can upload it."}</p>}
       <ul className="grid gap-2">
         {shown.slice(0, 300).map((c) => (
           <li key={c.id} data-company-row className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#e5e5e5] bg-white px-3 py-2 text-sm">

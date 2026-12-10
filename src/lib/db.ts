@@ -4060,6 +4060,49 @@ export async function importDirectory(bytes: Buffer, by: string) {
   return { added, updated, insurers: insurers.rows[0].n, total: total.rows[0].n };
 }
 
+// Add a company by hand (Homer, 10 Dec 2026), in Customer log → Companies. A company already on the list (same
+// name or KRA PIN) is not added twice.
+export async function addDirectoryEntry(raw: Record<string, unknown>, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const text = (key: string, max = 120) => String(raw[key] ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+  const name = text("name");
+  const key = nameKey(name);
+  if (key.length < 2) throw staffError("Enter the company name.", 400);
+  const insurer = raw.insurer === true;
+  const kraPin = cleanPin(raw.kraPin);
+  const email = text("email");
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw staffError("Check the email address.", 400);
+  const phone = text("phone", 40);
+  const days = text("paymentDays", 4);
+  if (days && !/^\d{1,3}$/.test(days)) throw staffError("Enter the days to pay as a number, e.g. 30, or leave it blank.", 400);
+  const same = await db.query<{ name: string }>(
+    `SELECT name FROM customer_directory WHERE name_key = $1 OR ($2 <> '' AND kra_pin = $2) ORDER BY id LIMIT 1`,
+    [key, kraPin],
+  );
+  if (same.rows[0]) throw staffError(same.rows[0].name + " is already on the list. Search for it below.", 400);
+  const saved = await db.query(
+    `INSERT INTO customer_directory (name, name_key, insurer, kra_pin, address, contact_name, contact_phone, contact_email, phone, email, payment_days, updated_by, source)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'manual') RETURNING *`,
+    [
+      name,
+      key,
+      insurer,
+      kraPin,
+      text("address", 200),
+      text("contactName"),
+      insurer ? phone : "",
+      insurer ? email : "",
+      insurer ? "" : phone,
+      insurer ? "" : email,
+      days ? Number(days) : null,
+      by.slice(0, 60),
+    ],
+  );
+  return mapDirectory(saved.rows[0]);
+}
+
 // Move a company into or out of the insurance company list.
 export async function setDirectoryInsurer(id: unknown, insurer: boolean, by: string) {
   await ensureReady();

@@ -1,7 +1,7 @@
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import { canManageCompanies } from "../../../../../lib/access";
-import { databaseConfigured, httpStatus, importDirectory, publicError, searchDirectory, setDirectoryInsurer, staffFromToken } from "../../../../../lib/db";
+import { addDirectoryEntry, databaseConfigured, httpStatus, importDirectory, publicError, searchDirectory, setDirectoryInsurer, staffFromToken } from "../../../../../lib/db";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -11,7 +11,7 @@ const headers = { "Cache-Control": "no-store" };
 
 // Regular customers and companies (Homer, 10 Dec 2026).
 // GET ?kind=insurer|customer|all&q=: search (any desk user). POST {action: "import", file: <base64 .xlsx>}: upload the
-// company list. POST {action: "insurer", id, insurer}: move a company into or out of the insurance company list.
+// company list. POST {action: "add", name, insurer, kraPin, ...}: add one company by hand. POST {action: "insurer", id, insurer}: move a company into or out of the insurance company list.
 // The POSTs are for Homer, James and Joyce only.
 export async function GET(request: Request) {
   if (!databaseConfigured()) return NextResponse.json({ error: "Bookings are not connected yet." }, { status: 503 });
@@ -46,6 +46,9 @@ export async function POST(request: Request) {
       const bytes = Buffer.from(base64, "base64");
       if (bytes.length < 100 || bytes.length > 5 * 1024 * 1024) return NextResponse.json({ error: "Choose the .xlsx file (under 5 MB)." }, { status: 400 });
       return NextResponse.json(await importDirectory(bytes, staff.username), { headers });
+    }
+    if (body.action === "add") {
+      return NextResponse.json({ company: await addDirectoryEntry(body, staff.username) }, { headers });
     }
     if (body.action === "insurer") {
       return NextResponse.json({ company: await setDirectoryInsurer(body.id, body.insurer === true, staff.username) }, { headers });

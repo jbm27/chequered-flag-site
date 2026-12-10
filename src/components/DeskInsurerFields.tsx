@@ -149,7 +149,7 @@ function InsurerPicker({ idPrefix, onPick }: { idPrefix: string; onPick: (compan
             {!list && <li className="p-2 text-sm text-[#595959]">Loading…</li>}
             {list && !shown.length && (
               <li className="p-2 text-sm text-[#595959]">
-                {list.length ? "No company matches. Type the name in the box instead." : "The company list is empty. Upload it in Customer log → Companies."}
+                {list.length ? "No company matches. Type the name in the Company name box instead. It is added to the list when the booking is saved." : "The company list is empty. Upload it in Customer log → Companies."}
               </li>
             )}
             {shown.map((c) => (

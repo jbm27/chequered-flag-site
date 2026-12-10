@@ -91,13 +91,19 @@ export function invoiceFromBooking(booking: StaffBooking, make: string, logo?: D
       ]
     : [
         { s: booking.customerName.toUpperCase(), bold: true, big: true },
+        ...(booking.customerPin ? [{ s: "KRA PIN: " + booking.customerPin }] : []),
         ...(booking.phone ? [{ s: "Tel: " + booking.phone }] : []),
         ...(booking.email ? [{ s: "Email: " + booking.email }] : []),
       ];
 
+  // An insurance company's invoice shows the company only, not the driver's details (Homer, 10 Dec 2026): our
+  // vehicle, the insured's own vehicle and the claim number.
   const vehicle = [
-    "Vehicle: " + make + (booking.plate ? ", " + booking.plate : ""),
-    (ins ? "Driver: " : "Hired by: ") + booking.customerName + (ins && booking.phone ? ", " + booking.phone : ""),
+    (ins ? "Our vehicle: " : "Vehicle: ") + make + (booking.plate ? ", " + booking.plate : ""),
+    ...(ins ? [] : ["Hired by: " + booking.customerName]),
+    ...(ins && (ins.claimVehicleReg || ins.claimVehicleMake)
+      ? ["Insured vehicle: " + [ins.claimVehicleReg, ins.claimVehicleMake].filter(Boolean).join(", ")]
+      : []),
     "Booking: " + booking.reference,
   ];
   if (ins?.claimRef) vehicle.push("Claim / ref. no.: " + ins.claimRef);

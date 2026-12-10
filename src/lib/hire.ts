@@ -729,6 +729,7 @@ export type StaffBooking = {
   overlapBy?: string;
   insurer?: InsurerDetails | null; // booked by an insurance company (e.g. a backup car); the customer is the driver
   hasAuthorisation?: boolean; // the company's authorisation (letter, email or LPO) is attached
+  customerPin?: string; // an ordinary booking's company KRA PIN, printed on the invoice
   invoiceNumber?: number | null; // the final invoice number, given when the car is collected (Customer log)
   invoiceDate?: string; // YYYY-MM-DD
   proformaNumber?: number | null; // the pro-forma invoice, numbered from 1000 when the vehicle is held
@@ -753,6 +754,9 @@ export type InsurerDetails = {
   authorisedHow: string; // Email, Letter, LPO, Phone call
   authorisationRef: string; // e.g. the LPO number
   paymentDays: number; // days to pay after the invoice date (usually 30)
+  // The insured's own vehicle, the one the claim is about (Homer, 10 Dec 2026). Optional.
+  claimVehicleReg: string; // e.g. KDA 123B
+  claimVehicleMake: string; // e.g. Toyota Fielder, white
 };
 
 export const INSURER_PAYMENT_DAYS = 30;
@@ -774,6 +778,8 @@ export function emptyInsurer(): InsurerDetails {
     authorisedHow: "",
     authorisationRef: "",
     paymentDays: INSURER_PAYMENT_DAYS,
+    claimVehicleReg: "",
+    claimVehicleMake: "",
   };
 }
 
@@ -794,6 +800,8 @@ export function cleanInsurer(raw: unknown): { insurer: InsurerDetails } | { erro
     authorisedHow: t("authorisedHow", 20),
     authorisationRef: t("authorisationRef", 60),
     paymentDays: Number(r.paymentDays) > 0 && Number(r.paymentDays) <= 180 ? Math.round(Number(r.paymentDays)) : INSURER_PAYMENT_DAYS,
+    claimVehicleReg: t("claimVehicleReg", 20).toUpperCase(),
+    claimVehicleMake: t("claimVehicleMake", 80),
   };
   // Required (Homer, 9 Dec 2026): company name, KRA PIN and claim or reference number. Everything else is optional.
   if (insurer.company.length < 2) return { error: "Enter the insurance company's name." };

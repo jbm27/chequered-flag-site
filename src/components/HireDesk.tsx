@@ -20,7 +20,7 @@ import { useCalendarScroll } from "./useCalendarScroll";
 import { bookingCodes, duplicateCodes, looksLikeMpesaCode, normaliseCode } from "../lib/payments";
 import DeskCustomers, { type LicenceOnFileRow } from "./DeskCustomers";
 import DeskPerformance from "./DeskPerformance";
-import { canCorrectReport, canManageDiscountCodes, canManageFleet, canSetInvoiceNumbers, canSeePerformance, canUseCalendarLink } from "../lib/access";
+import { canCorrectReport, canManageCompanies, canManageDiscountCodes, canManageFleet, canSetInvoiceNumbers, canSeePerformance, canUseCalendarLink } from "../lib/access";
 import DeskDocuments from "./DeskDocuments";
 import WorkshopHistory from "./WorkshopHistory";
 import { VehicleInvoices } from "./DeskInvoices";
@@ -59,6 +59,8 @@ const WIN = 28;
 const PAID = { bg: "#137333", fg: "#ffffff" };
 const PART = { bg: "#feefc3", fg: "#5f4400" };
 const UNPAID = { bg: "#c5221f", fg: "#ffffff" };
+// Insurance company bookings (Homer, 10 Dec 2026): blue until paid in full and confirmed, then green.
+const INSURER = { bg: "#1a56c4", fg: "#ffffff" };
 const BUFFER = "#c4c7c5";
 
 const CHIP_PAID: Chip = { label: "Paid in full", bg: "#137333", fg: "#ffffff", bd: "#137333" };
@@ -67,6 +69,7 @@ const CHIP_CODE: Chip = { label: "Payment code to check", bg: "#e8f0fe", fg: "#1
 const CHIP_LATE: Chip = { label: "Unpaid, pick-up reached", bg: "#c5221f", fg: "#ffffff", bd: "#c5221f" };
 const CHIP_PART: Chip = { label: "Part paid", bg: "#feefc3", fg: "#5f4400", bd: "#f9d46b" };
 const CHIP_QUOTE: Chip = { label: "Quote, not held", bg: "#e8def8", fg: "#3c1f7a", bd: "#cdb9f0" };
+const CHIP_INSURER: Chip = { label: "Insurance, awaiting payment", bg: "#1a56c4", fg: "#ffffff", bd: "#1a56c4" };
 const CHIP_CLOSED: Chip = { label: "Closed", bg: "#e8eaed", fg: "#3c4043", bd: "#dadce0" };
 
 const TYPES = [
@@ -187,6 +190,7 @@ function chipFor(booking: StaffBooking, today: string): Chip {
   if (booking.status === "confirmed") return part ? { ...CHIP_PART, label: "Balance owed" } : CHIP_PAID;
   if (booking.status === "quote") return CHIP_QUOTE;
   if (booking.status === "cancelled") return CHIP_CLOSED;
+  if (booking.insurer) return part ? { ...CHIP_INSURER, label: "Insurance, part paid" } : CHIP_INSURER;
   if (booking.pickup <= today) return part ? { ...CHIP_PART, label: "Balance owed, pick-up reached" } : CHIP_LATE;
   const hold = holdInfo(booking);
   if (hold.flagged) return { ...CHIP_LATE, label: "Unpaid for " + (hold.hours >= 48 ? Math.floor(hold.hours / 24) + " days" : "24h+") };
@@ -1365,6 +1369,7 @@ export default function HireDesk() {
                 <Legend bg={PAID.bg} h={16} label="Paid in full" />
                 <Legend bg={PART.bg} h={16} label="Part paid" />
                 <Legend bg={UNPAID.bg} h={16} label="Not paid yet" />
+                <Legend bg={INSURER.bg} h={16} label="Insurance company, not paid yet" />
                 <span className="inline-flex items-center gap-1.5">
                   <span aria-hidden="true" className="inline-block h-4 w-6 rounded border-2 border-dashed border-[#171717]" />
                   ⇄ Approved overlap on the same vehicle
@@ -1434,7 +1439,8 @@ export default function HireDesk() {
                           const gap = lanes > 1 ? 12 : 4;
                           const fullyPaid = balanceOf(booking) === 0 && (booking.status === "confirmed" || booking.amountPaid > 0);
                           const partPaid = !fullyPaid && booking.amountPaid > 0;
-                          const pal = fullyPaid ? PAID : partPaid ? PART : UNPAID;
+                          const insurerOwes = Boolean(booking.insurer) && !(fullyPaid && booking.status === "confirmed");
+                          const pal = insurerOwes ? INSURER : fullyPaid ? PAID : partPaid ? PART : UNPAID;
                           const parts: React.ReactNode[] = [];
                           // The bar fills the pick-up day through the drop-off day.
                           const hire = bufferBox(start, end - start);
@@ -1463,6 +1469,7 @@ export default function HireDesk() {
                                   }}
                                 >
                                   {booking.overlapApproved ? "⇄ " : ""}
+                                  {booking.insurer ? booking.insurer.company + " · " : ""}
                                   {booking.customerName}
                                   {fullyPaid ? "" : partPaid ? " · part paid" : " · unpaid"}
                                 </button>
@@ -2338,6 +2345,7 @@ export default function HireDesk() {
                 await loadBookings();
               }}
               canSetInvoiceNumbers={canSetInvoiceNumbers(signedIn)}
+              canManageCompanies={canManageCompanies(signedIn)}
               onChanged={async (message) => {
                 setNotice(message);
                 await loadBookings();

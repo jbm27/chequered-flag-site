@@ -82,7 +82,11 @@ export default function DeskBookingHistory({
           const month = monthOf(b.pickup);
           const heading = month !== lastMonth;
           lastMonth = month;
-          const status = STATUS[b.status] || STATUS.cancelled;
+          // Insurance company bookings are blue until paid in full and confirmed (Homer, 10 Dec 2026).
+          const status =
+            b.insurer && (b.status === "pending" || (b.status === "confirmed" && b.amountPaid < b.total))
+              ? { label: "Insurance, awaiting payment", cls: "border-[#1a56c4] bg-[#1a56c4] text-white" }
+              : STATUS[b.status] || STATUS.cancelled;
           return (
             <li key={b.id} className="grid gap-2">
               {heading && <h3 className="mt-2 text-[13px] font-bold uppercase tracking-[1.5px] text-[#595959]">{month}</h3>}

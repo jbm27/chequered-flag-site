@@ -50,3 +50,11 @@ export const CORRECTION_USERS = ["joyce.wanjiru", "james.boyd.moss"];
 export function canCorrectReport(username: string | null | undefined) {
   return Boolean(username) && CORRECTION_USERS.includes(String(username).trim().toLowerCase());
 }
+
+// The company list (Customer log → Companies): uploading the spreadsheet and moving companies in or out of the
+// insurance company list. Homer, James and Joyce (10 Dec 2026). Any desk user can search it. Checked on the server.
+export const COMPANY_LIST_USERS = ["homer.johnstone", "james.boyd.moss", "joyce.wanjiru"];
+
+export function canManageCompanies(username: string | null | undefined) {
+  return Boolean(username) && COMPANY_LIST_USERS.includes(String(username).trim().toLowerCase());
+}

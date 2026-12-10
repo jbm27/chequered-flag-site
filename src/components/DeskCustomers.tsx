@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { exclusiveEnd, ksh, type StaffBooking } from "../lib/hire";
 import { InsuranceBookings, InvoiceButton, InvoiceNumbers, InvoiceSearch } from "./DeskInvoices";
 import DeskBookingHistory from "./DeskBookingHistory";
+import DeskCompanies from "./DeskCompanies";
 
 // Customer log on the hire desk. Built from the bookings the desk already loads, so it needs no extra storage.
 // Customers are matched by mobile number (last 9 digits, so +254 7… and 07… match), or by email if there is no number.
@@ -41,6 +42,7 @@ const TABS = [
   { id: "top", label: "Top spenders" },
   { id: "insurance", label: "Insurance bookings" },
   { id: "history", label: "All bookings" },
+  { id: "companies", label: "Companies" },
 ] as const;
 type Tab = (typeof TABS)[number]["id"];
 
@@ -231,6 +233,7 @@ export default function DeskCustomers({
   onOpenBooking,
   onLicenceRemoved,
   canSetInvoiceNumbers = false,
+  canManageCompanies = false,
   onChanged = () => undefined,
 }: {
   bookings: StaffBooking[];
@@ -239,6 +242,7 @@ export default function DeskCustomers({
   onOpenBooking: (id: string) => void;
   onLicenceRemoved?: (who: string) => void;
   canSetInvoiceNumbers?: boolean;
+  canManageCompanies?: boolean;
   onChanged?: (message: string) => void | Promise<void>;
 }) {
   const [tab, setTab] = useState<Tab>("all");
@@ -253,6 +257,7 @@ export default function DeskCustomers({
     top: customers.filter((c) => c.top).length,
     insurance: bookings.filter((b) => b.insurer && (b.status === "pending" || b.status === "confirmed")).length,
     history: null,
+    companies: null,
   };
 
   const needle = query.trim().toLowerCase();
@@ -298,6 +303,8 @@ export default function DeskCustomers({
             ? "Customers who have paid " + ksh(TOP_SPEND) + " or more in total."
             : tab === "insurance"
               ? "Hires booked by an insurance company: who authorised them, the invoice, and what is still to be paid."
+            : tab === "companies"
+              ? "Regular customers, companies and insurance companies. Their details fill in when you type their name in + Add booking (or choose the insurance company from the list)."
             : tab === "history"
               ? "Every booking, however old, newest first by the day the vehicle went out. Each shows the day it was booked."
             : "Everyone who has held or paid for a hire. Regular hirers have " +
@@ -308,7 +315,9 @@ export default function DeskCustomers({
       </p>
       <InvoiceNumbers canSet={canSetInvoiceNumbers} refresh={bookings.map((b) => b.invoiceNumber || "").join(",")} />
       <InvoiceSearch />
-      {tab === "history" ? (
+      {tab === "companies" ? (
+        <DeskCompanies canManage={canManageCompanies} />
+      ) : tab === "history" ? (
         <DeskBookingHistory onChanged={onChanged} canEditNumber={canSetInvoiceNumbers} />
       ) : tab === "insurance" ? (
         <InsuranceBookings bookings={bookings} today={today} onOpenBooking={onOpenBooking} onChanged={onChanged} />

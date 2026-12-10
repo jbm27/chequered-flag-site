@@ -45,6 +45,7 @@ import {
   emptyInsurer,
   formatDayShort,
   type InsurerDetails,
+  PROFORMA_START,
 } from "./hire";
 
 const SESSION_DAYS = 14;
@@ -217,6 +218,11 @@ async function setup() {
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_number integer;
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_date date;
     CREATE UNIQUE INDEX IF NOT EXISTS bookings_invoice_number_idx ON bookings (invoice_number) WHERE invoice_number IS NOT NULL;
+    -- Pro-forma invoices (Homer, 10 Dec 2026): their own numbers from 1000, given when the vehicle is held, so the
+    -- customer can download one when booking. The final invoice number is given when the car is collected.
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS proforma_number integer;
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS proforma_date date;
+    CREATE UNIQUE INDEX IF NOT EXISTS bookings_proforma_number_idx ON bookings (proforma_number) WHERE proforma_number IS NOT NULL;
     -- The accountant's corrections to the performance figures (Homer, 9 Dec 2026): one row per vehicle and day.
     -- status 'in' / 'out' / 'ws' (null = as booked) and income net of VAT (null = as booked). The bookings are never
     -- changed; the performance section and its report use these instead of the booked figures for that day.
@@ -1121,8 +1127,9 @@ export async function createBooking(
     }
     if (!inserted) throw new Error("Could not save the booking. Please try again.");
     if (insurer) await client.query(`UPDATE bookings SET insurer = $2::jsonb WHERE id = $1`, [bookingId, JSON.stringify(insurer)]);
-    // Website and back-end bookings get the next invoice number as soon as the vehicle is held or paid.
-    await assignInvoiceNumber(client, bookingId);
+    // Website and back-end bookings get a pro-forma number as soon as the vehicle is held or paid. The final
+    // invoice number is given when the car is collected (the gate log or Past jobs records it going out).
+    const proforma = await assignProformaNumber(client, bookingId);
     if (opts?.documents) {
       await client.query(
         `INSERT INTO booking_documents (booking_id, drivers, signature, agreement_version, schedule)
@@ -1195,6 +1202,9 @@ export async function createBooking(
     return {
       reviewToken,
       reference,
+      customerName: booking.customer.name,
+      proformaNumber: proforma,
+      proformaDate: proforma ? todayNairobi() : "",
       status: booking.manual ? "quote" : opts?.confirmed ? "confirmed" : "pending",
       manual: booking.manual,
       model: booking.model.name,
@@ -1292,6 +1302,8 @@ function mapStaff(row: Record<string, unknown>): StaffBooking {
     hasAuthorisation: Boolean(row.has_authorisation),
     invoiceNumber: row.invoice_number === null || row.invoice_number === undefined ? null : Number(row.invoice_number),
     invoiceDate: row.invoice_date ? String(row.invoice_date).slice(0, 10) : "",
+    proformaNumber: row.proforma_number === null || row.proforma_number === undefined ? null : Number(row.proforma_number),
+    proformaDate: row.proforma_date ? String(row.proforma_date).slice(0, 10) : "",
     invoiceVersion: Number(row.invoice_version || 1),
     invoiceRevisedOn: row.invoice_revised_on ? String(row.invoice_revised_on).slice(0, 10) : "",
     invoiceRevisions: Array.isArray(row.invoice_revisions)
@@ -1326,7 +1338,7 @@ export async function listBookings() {
             days, daily_rate, hire_total, insurance_total, delivery_fee, total_due,
             ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
             source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
-            overlap_approved, overlap_note, overlap_by, insurer, invoice_number, invoice_date::text,
+            overlap_approved, overlap_note, overlap_by, insurer, invoice_number, invoice_date::text, proforma_number, proforma_date::text,
             invoice_version, invoice_revised_on::text, ${INVOICE_REVISIONS_SQL},
             EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation,
             EXISTS (SELECT 1 FROM booking_documents d WHERE d.booking_id = bookings.id) AS has_documents,
@@ -1425,7 +1437,7 @@ async function decideQuote(db: Pool, id: string, staffNote: string, nextStatus: 
       [id, nextStatus, vehicleId, fee, total, staffNote],
     );
     if (saved.rowCount !== 1) throw staffError("That booking has already been updated.", 409);
-    await assignInvoiceNumber(client, id);
+    await assignProformaNumber(client, id);
     await client.query("COMMIT");
     return { ok: true };
   } catch (error) {
@@ -2918,6 +2930,7 @@ export async function saveVehicleJob(
     );
     odometer = (updated.rowCount || 0) > 0;
   }
+  if (kmOut !== null && row.vehicle_id === vehicleId) await issueFinalOnCollection(bookingId);
   return { ok: true, reference: row.reference, odometer: odometer ? newest : null };
 }
 
@@ -3391,7 +3404,43 @@ async function assignInvoiceNumber(client: PoolClient, bookingId: string): Promi
   return number;
 }
 
-export async function issueInvoice(bookingId: string) {
+// Gives a held or paid booking the next pro-forma number (inside the caller's transaction): 1000 for the first,
+// then one more than the highest given. Returns the booking's number, or null (a quote or closed booking).
+async function assignProformaNumber(client: PoolClient, bookingId: string): Promise<number | null> {
+  await client.query(`SELECT pg_advisory_xact_lock(726001)`);
+  const found = await client.query(`SELECT status, proforma_number FROM bookings WHERE id = $1`, [bookingId]);
+  const row = found.rows[0];
+  if (!row) return null;
+  if (row.proforma_number !== null) return Number(row.proforma_number);
+  if (row.status !== "pending" && row.status !== "confirmed") return null;
+  const max = await client.query<{ n: number | null }>(`SELECT MAX(proforma_number) AS n FROM bookings`);
+  const number = Math.max(PROFORMA_START, max.rows[0]?.n === null || max.rows[0]?.n === undefined ? 0 : Number(max.rows[0].n) + 1);
+  await client.query(`UPDATE bookings SET proforma_number = $2, proforma_date = $3::date WHERE id = $1`, [bookingId, number, todayNairobi()]);
+  return number;
+}
+
+// The car has been collected (logged going out at the gate or in Past jobs): the booking gets its final invoice
+// number, if the starting number is set and it has none yet.
+async function issueFinalOnCollection(bookingId: string) {
+  const db = pool();
+  if (!db) return;
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`SELECT 1 FROM bookings WHERE id = $1 FOR UPDATE`, [bookingId]);
+    await assignInvoiceNumber(client, bookingId);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    console.error("Final invoice number on collection failed", error);
+  } finally {
+    client.release();
+  }
+}
+
+// kind "proforma" (the default before collection): makes sure the booking has its pro-forma number. kind "final":
+// the desk issues the final invoice (the car has been collected), giving it the next invoice number.
+export async function issueInvoice(bookingId: string, kind: "proforma" | "final" = "final") {
   await ensureReady();
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
@@ -3404,7 +3453,8 @@ export async function issueInvoice(bookingId: string) {
     if (!row) throw staffError("That booking was not found.", 404);
     // Only a held or paid booking gets a number. Without one (no starting number set yet, or a quote or closed
     // booking) the invoice downloads as a DRAFT so it can be looked at.
-    if (row.invoice_number === null) await assignInvoiceNumber(client, bookingId);
+    if (kind === "proforma") await assignProformaNumber(client, bookingId);
+    else if (row.invoice_number === null) await assignInvoiceNumber(client, bookingId);
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
@@ -3568,7 +3618,7 @@ async function recordInvoiceRevision(client: PoolClient, id: string, before: Inv
 }
 
 // Bookings with an invoice number, for the invoice folder and the invoice search (any age).
-async function invoicedBookings(where: string, params: unknown[]): Promise<StaffBooking[]> {
+async function invoicedBookings(where: string, params: unknown[], withProforma = false): Promise<StaffBooking[]> {
   await ensureReady();
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
@@ -3579,10 +3629,10 @@ async function invoicedBookings(where: string, params: unknown[]): Promise<Staff
             days, daily_rate, hire_total, insurance_total, delivery_fee, total_due,
             ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
             source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
-            overlap_approved, overlap_note, overlap_by, insurer, invoice_number, invoice_date::text,
+            overlap_approved, overlap_note, overlap_by, insurer, invoice_number, invoice_date::text, proforma_number, proforma_date::text,
             invoice_version, invoice_revised_on::text, ${INVOICE_REVISIONS_SQL},
             EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation
-     FROM bookings WHERE invoice_number IS NOT NULL AND ${where}
+     FROM bookings WHERE ${withProforma ? "(invoice_number IS NOT NULL OR proforma_number IS NOT NULL)" : "invoice_number IS NOT NULL"} AND ${where}
      ORDER BY invoice_date DESC NULLS LAST, invoice_number DESC
      LIMIT 500`,
     params,
@@ -3608,7 +3658,7 @@ export async function bookingHistory(rawQuery: unknown, rawOffset: unknown) {
             b.days, b.daily_rate, b.hire_total, b.insurance_total, b.delivery_fee, b.total_due,
             b.ooh, b.ooh_note, b.mpesa_code, b.status, b.staff_note, b.created_at, b.amount_paid, b.payment_log, b.price_set_by,
             b.source, COALESCE(b.held_at, b.created_at) AS held_at, b.discount, b.discount_note, b.discount_by, b.discount_at,
-            b.overlap_approved, b.overlap_note, b.overlap_by, b.insurer, b.invoice_number, b.invoice_date::text,
+            b.overlap_approved, b.overlap_note, b.overlap_by, b.insurer, b.invoice_number, b.invoice_date::text, b.proforma_number, b.proforma_date::text,
             b.invoice_version, b.invoice_revised_on::text,
             (SELECT json_agg(json_build_object('version', r.version, 'at', r.changed_at, 'by', r.changed_by, 'changes', r.changes) ORDER BY r.version)
               FROM invoice_revisions r WHERE r.booking_id = b.id) AS invoice_revisions,
@@ -3620,7 +3670,7 @@ export async function bookingHistory(rawQuery: unknown, rawOffset: unknown) {
         OR regexp_replace(b.phone, '\\D', '', 'g') LIKE '%' || NULLIF(regexp_replace($1, '\\D', '', 'g'), '') || '%'
         OR replace(v.plate, ' ', '') ILIKE '%' || $3 || '%'
         OR COALESCE(b.insurer->>'company', '') ILIKE $2
-        OR b.invoice_number::text = $4
+        OR b.invoice_number::text = $4 OR b.proforma_number::text = $4
      ORDER BY b.pickup_on DESC, b.created_at DESC
      LIMIT 50 OFFSET $5`,
     [query, like, plain, digits, offset],
@@ -3638,9 +3688,10 @@ export function invoicesForVehicle(vehicleId: string) {
 
 // Customer log → Find an invoice: the booking with that invoice number, however old.
 export async function findInvoice(raw: unknown) {
-  const number = Number(String(raw ?? "").replace(/^\s*(inv)?[\s#-]*/i, "").trim());
+  // "23151", "#23151", "INV-23151", or a pro-forma number ("1001", "PF-1001", "pro-forma 1001").
+  const number = Number(String(raw ?? "").replace(/^\s*(inv|pf|pro-?\s?forma)?[\s#-]*/i, "").trim());
   if (!Number.isInteger(number) || number < 1 || number > 2_000_000_000) return [];
-  return invoicedBookings("invoice_number = $1", [number]);
+  return invoicedBookings("(invoice_number = $1 OR proforma_number = $1)", [number], true);
 }
 
 async function listBookingById(id: string): Promise<StaffBooking | null> {
@@ -3653,7 +3704,7 @@ async function listBookingById(id: string): Promise<StaffBooking | null> {
             days, daily_rate, hire_total, insurance_total, delivery_fee, total_due,
             ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
             source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
-            overlap_approved, overlap_note, overlap_by, insurer, invoice_number, invoice_date::text,
+            overlap_approved, overlap_note, overlap_by, insurer, invoice_number, invoice_date::text, proforma_number, proforma_date::text,
             invoice_version, invoice_revised_on::text, ${INVOICE_REVISIONS_SQL},
             EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation
      FROM bookings WHERE id = $1`,

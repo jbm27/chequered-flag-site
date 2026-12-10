@@ -79,7 +79,7 @@ export async function POST(request: Request) {
       });
     }
     if (body.action === "issue") {
-      return NextResponse.json(await issueInvoice(String(body.bookingId ?? "")), { headers: { "Cache-Control": "no-store" } });
+      return NextResponse.json(await issueInvoice(String(body.bookingId ?? ""), body.kind === "proforma" ? "proforma" : "final"), { headers: { "Cache-Control": "no-store" } });
     }
     return NextResponse.json({ error: "Unknown action." }, { status: 400 });
   } catch (error) {

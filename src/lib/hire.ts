@@ -660,6 +660,9 @@ export type AvailabilityResponse = {
 
 export type PublicBookingResult = {
   reference: string;
+  customerName?: string;
+  proformaNumber?: number | null; // the pro-forma invoice the customer can download (from 1000)
+  proformaDate?: string;
   status: "pending" | "quote" | "confirmed";
   manual: boolean;
   model: string;
@@ -726,8 +729,10 @@ export type StaffBooking = {
   overlapBy?: string;
   insurer?: InsurerDetails | null; // booked by an insurance company (e.g. a backup car); the customer is the driver
   hasAuthorisation?: boolean; // the company's authorisation (letter, email or LPO) is attached
-  invoiceNumber?: number | null; // set the first time the invoice is downloaded, counting up (Customer log)
+  invoiceNumber?: number | null; // the final invoice number, given when the car is collected (Customer log)
   invoiceDate?: string; // YYYY-MM-DD
+  proformaNumber?: number | null; // the pro-forma invoice, numbered from 1000 when the vehicle is held
+  proformaDate?: string; // YYYY-MM-DD
   invoiceVersion?: number; // 1, then one more each time an edit changes what the invoice shows
   invoiceRevisedOn?: string; // YYYY-MM-DD of the latest version
   invoiceRevisions?: { version: number; at: string; by: string; changes: string }[];
@@ -751,6 +756,8 @@ export type InsurerDetails = {
 };
 
 export const INSURER_PAYMENT_DAYS = 30;
+// Pro-forma invoices count up from here (Homer, 10 Dec 2026), separately from the final invoice numbers.
+export const PROFORMA_START = 1000;
 export const AUTHORISED_HOW = ["Email", "Letter", "LPO", "Phone call", "Other"] as const;
 
 export function emptyInsurer(): InsurerDetails {

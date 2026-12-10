@@ -10,12 +10,15 @@ import { insurerAuthorised, invoiceDueDate, ksh, type StaffBooking } from "../li
 
 const btn = "inline-flex min-h-[34px] cursor-pointer items-center whitespace-nowrap rounded-lg border border-[#dadce0] bg-white px-3 text-[13px] font-bold disabled:opacity-60";
 
-async function downloadIssued(body: { booking: StaffBooking; vehicleMake: string }) {
+async function downloadIssued(body: { booking: StaffBooking; vehicleMake: string }, kind: "final" | "proforma" = "final") {
   const issued = body.booking;
   const logo = await loadPdfLogo();
-  downloadPdf(buildInvoicePdf(invoiceFromBooking(issued, body.vehicleMake, logo)), invoiceFileName(issued.invoiceNumber || 0, issued.reference));
+  const number = (kind === "proforma" ? issued.proformaNumber : issued.invoiceNumber) || 0;
+  downloadPdf(buildInvoicePdf(invoiceFromBooking(issued, body.vehicleMake, logo, kind)), invoiceFileName(number, issued.reference, kind === "proforma"));
   return issued;
 }
+
+const link = "text-xs font-bold text-[#174ea6] underline disabled:opacity-50";
 
 // canEditNumber (Homer and James, in Customer log → All bookings): change the number before downloading.
 export function InvoiceButton({
@@ -95,8 +98,13 @@ export function InvoiceButton({
           disabled={busy}
           onClick={() =>
             run(async () => {
-              const issued = await downloadIssued(await post({ action: "issue" }));
-              if (!booking.invoiceNumber && issued.invoiceNumber) await onIssued("Invoice #" + issued.invoiceNumber + " made for " + issued.reference + ".");
+              // Before the car is collected: the pro-forma. Once the final invoice has its number: the final invoice.
+              if (booking.invoiceNumber) {
+                await downloadIssued(await post({ action: "issue", kind: "final" }));
+              } else {
+                const issued = await downloadIssued(await post({ action: "issue", kind: "proforma" }), "proforma");
+                if (!booking.proformaNumber && issued.proformaNumber) await onIssued("Pro-forma #" + issued.proformaNumber + " made for " + issued.reference + ".");
+              }
             })
           }
           className={btn}
@@ -105,9 +113,43 @@ export function InvoiceButton({
             ? "Making…"
             : booking.invoiceNumber
               ? "Invoice #" + booking.invoiceNumber + ((booking.invoiceVersion || 1) > 1 ? " v" + booking.invoiceVersion : "") + " ↓"
-              : "Download invoice"}
+              : booking.proformaNumber
+                ? "Pro-forma #" + booking.proformaNumber + " ↓"
+                : "Pro-forma ↓"}
         </button>
       )}
+      {!editing && booking.invoiceNumber && booking.proformaNumber ? (
+        <button
+          type="button"
+          disabled={busy}
+          data-proforma-link
+          className={link}
+          onClick={() => run(async () => void (await downloadIssued(await post({ action: "issue", kind: "proforma" }), "proforma")))}
+        >
+          Pro-forma #{booking.proformaNumber}
+        </button>
+      ) : null}
+      {!editing && !booking.invoiceNumber && (booking.status === "pending" || booking.status === "confirmed") ? (
+        <button
+          type="button"
+          disabled={busy}
+          data-issue-final
+          className={link}
+          onClick={() => {
+            if (!window.confirm("Issue the final invoice? Do this once the car has been collected. (Logging it going out at the gate does this too.)")) return;
+            run(async () => {
+              const issued = await downloadIssued(await post({ action: "issue", kind: "final" }));
+              await onIssued(
+                issued.invoiceNumber
+                  ? "Final invoice #" + issued.invoiceNumber + " made for " + issued.reference + "."
+                  : "The final invoice is a draft until the starting invoice number is set.",
+              );
+            })
+          }}
+        >
+          Issue final invoice
+        </button>
+      ) : null}
       {canEditNumber && !editing && (
         <button
           type="button"
@@ -257,8 +299,8 @@ export function InvoiceNumbers({ canSet, refresh }: { canSet: boolean; refresh: 
             ? "…"
             : settings.next
               ? "the next invoice will be #" + settings.next + (settings.lastIssued ? " (last given #" + settings.lastIssued + ")" : "") +
-                ". Every website and back-end booking gets the next number when its vehicle is held."
-              : "not set yet. Invoices download as a DRAFT (no number) until the starting number is set."}
+                ". A booking gets the next final invoice number when the car is collected (logged going out at the gate, or Issue final invoice). Pro-forma invoices have their own numbers from 1000, given when the vehicle is held."
+              : "not set yet. Final invoices download as a DRAFT (no number) until the starting number is set. Pro-forma invoices have their own numbers from 1000."}
         </span>
         {canSet && !editing && (
           <button type="button" onClick={() => { setEditing(true); setValue(settings?.next ? String(settings.next) : ""); }} className={btn}>

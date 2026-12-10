@@ -16,6 +16,7 @@ export type InvoiceLine = { description: string; qty: string; unit: string; amou
 
 export type InvoiceData = {
   number: number;
+  proforma?: boolean; // a pro-forma invoice (numbered from 1000), not the final tax invoice
   date: string; // dd/mm/yyyy
   preparedFor: { s: string; bold?: boolean; big?: boolean }[];
   vehicle: string[];
@@ -47,7 +48,10 @@ function dayMonth(iso: string) {
 }
 
 // What goes on the invoice for a booking (a DRAFT if it has no invoice number yet).
-export function invoiceFromBooking(booking: StaffBooking, make: string, logo?: DocImage | null): InvoiceData {
+// kind "proforma" (Homer, 10 Dec 2026): the pro-forma invoice the customer gets when booking, with its own number
+// from 1000. The final invoice (kind "final") is issued when the car is collected.
+export function invoiceFromBooking(booking: StaffBooking, make: string, logo?: DocImage | null, kind: "final" | "proforma" = "final"): InvoiceData {
+  const proforma = kind === "proforma";
   const lines: InvoiceLine[] = [];
   const days = Math.max(1, booking.days);
   lines.push({
@@ -105,19 +109,26 @@ export function invoiceFromBooking(booking: StaffBooking, make: string, logo?: D
   }
 
   // No number yet (the starting number isn't set, or the booking isn't held): a DRAFT dated today, to look at.
-  const number = booking.invoiceNumber || 0;
-  const invoiceDate = booking.invoiceDate || todayNairobi();
+  const number = (proforma ? booking.proformaNumber : booking.invoiceNumber) || 0;
+  const invoiceDate = (proforma ? booking.proformaDate : booking.invoiceDate) || todayNairobi();
   const due = invoiceDueDate({ insurer: booking.insurer, invoiceDate });
-  const quote = number ? "Please quote invoice #" + number + " when you pay." : "Draft: the invoice number is added when it is issued.";
-  const terms =
-    balance === 0
+  const quote = proforma
+    ? "Please quote booking " + booking.reference + " when you pay."
+    : number
+      ? "Please quote invoice #" + number + " when you pay."
+      : "Draft: the invoice number is added when it is issued.";
+  const terms = [
+    ...(proforma ? ["Pro-forma invoice, not a tax invoice. The final invoice is issued when the vehicle is collected."] : []),
+    ...(balance === 0
       ? ["Paid in full. Thank you."]
       : ins
         ? ["Payment within " + (ins.paymentDays || 30) + " days of the invoice date, by " + dmy(due) + ".", quote]
-        : ["Full payment before collection.", quote];
+        : ["Full payment before collection.", quote]),
+  ];
 
   return {
     number,
+    proforma,
     date: dmy(invoiceDate),
     preparedFor,
     vehicle,
@@ -129,9 +140,9 @@ export function invoiceFromBooking(booking: StaffBooking, make: string, logo?: D
     balance: ksh(balance),
     terms,
     notes: [booking.plate ? booking.plate.replace(/\s/g, "") : "", ins?.claimRef ? "Claim " + ins.claimRef : ""].filter(Boolean).join(" · "),
-    version: booking.invoiceVersion || 1,
-    revised: booking.invoiceRevisedOn ? dmy(booking.invoiceRevisedOn) : "",
-    changes: booking.invoiceRevisions?.length ? booking.invoiceRevisions[booking.invoiceRevisions.length - 1].changes : "",
+    version: proforma ? 1 : booking.invoiceVersion || 1,
+    revised: !proforma && booking.invoiceRevisedOn ? dmy(booking.invoiceRevisedOn) : "",
+    changes: !proforma && booking.invoiceRevisions?.length ? booking.invoiceRevisions[booking.invoiceRevisions.length - 1].changes : "",
     logo,
   };
 }
@@ -189,8 +200,14 @@ export function buildInvoicePdf(data: InvoiceData): Uint8Array {
   );
   yr -= 10;
   box(colX, yr, right - colX, 56);
-  textAt(data.number ? "INVOICE #" + data.number : "INVOICE - DRAFT", colX + 10, yr - 24, 16, true);
-  if (!data.number) {
+  textAt(
+    data.proforma ? (data.number ? "PRO-FORMA INVOICE #" + data.number : "PRO-FORMA INVOICE") : data.number ? "INVOICE #" + data.number : "INVOICE - DRAFT",
+    colX + 10,
+    yr - 24,
+    data.proforma ? 13 : 16,
+    true,
+  );
+  if (!data.number && !data.proforma) {
     // Large grey DRAFT across the page.
     ops += "q 0.88 g BT /F2 110 Tf 0.819 0.574 -0.574 0.819 130 250 Tm (DRAFT) Tj ET Q\n";
   }
@@ -283,6 +300,7 @@ export function buildInvoicePdf(data: InvoiceData): Uint8Array {
   return assemblePdf([ops], images);
 }
 
-export function invoiceFileName(number: number, reference = "") {
+export function invoiceFileName(number: number, reference = "", proforma = false) {
+  if (proforma) return "PRO-FORMA-" + (number || reference) + ".pdf";
   return number ? "INV-" + number + ".pdf" : "INV-DRAFT" + (reference ? "-" + reference : "") + ".pdf";
 }

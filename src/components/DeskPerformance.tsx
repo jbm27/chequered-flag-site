@@ -633,6 +633,15 @@ export default function DeskPerformance({ today, canCorrect = false }: { today: 
         />
         <Tile label="Hire days" value={stats.hireDays.toLocaleString("en-US")} note={"Across " + fleet + " vehicles"} />
         <Tile
+          label="Insurance jobs"
+          value={stats.insuranceDays.toLocaleString("en-US") + (stats.insuranceDays === 1 ? " day" : " days")}
+          note={
+            stats.insuranceDays
+              ? ksh(Math.round(stats.insuranceIncome)) + " of the income, net of VAT. Highlighted blue below"
+              : "No cars out on insurance company bookings"
+          }
+        />
+        <Tile
           label="Average income per hire day"
           value={stats.hireDays ? ksh(Math.round(stats.income / stats.hireDays)) : "–"}
         />
@@ -712,13 +721,18 @@ export default function DeskPerformance({ today, canCorrect = false }: { today: 
               </tr>
             </thead>
             <tbody>
-              {rows.map(({ v, days, income }) => {
+              {rows.map(({ v, days, income, insuranceDays }) => {
                 const u = stats.reportDays ? days / stats.reportDays : 0;
                 const color = group(v.category) === "saloon" ? C.bar : C.suv;
                 return (
-                  <tr key={v.id} className="border-b border-[#f0efec] align-middle">
+                  <tr key={v.id} data-perf-row={v.plate} className={"border-b border-[#f0efec] align-middle" + (insuranceDays ? " bg-[#eef3fd]" : "")}>
                     <td className="px-2 py-1.5">
                       <strong>{v.plate}</strong> <span className="text-[#595959]">{v.model}</span>
+                      {insuranceDays > 0 && (
+                        <span data-insurance-days className="ml-1.5 whitespace-nowrap rounded-[10px] border border-[#aecbfa] bg-[#e8f0fe] px-2 py-0.5 text-[11px] font-bold text-[#174ea6]">
+                          Insurance · {insuranceDays} {insuranceDays === 1 ? "day" : "days"}
+                        </span>
+                      )}
                     </td>
                     <td className="px-2 py-1.5 tabular-nums">{days}</td>
                     <td className="px-2 py-1.5">

@@ -45,6 +45,12 @@ export default function DeskAccountSheet({ data, startMonth, onSaved }: { data: 
     (data.corrections || []).forEach((c) => map.set(c.vehicleId + "|" + c.day, c));
     return map;
   }, [data.corrections]);
+  // Insurance company bookings are shown blue (Homer, 10 Dec 2026).
+  const insuredSets = useMemo(
+    () => Object.fromEntries(Object.entries(data.insurance || {}).map(([id, list]) => [id, new Set(list)])),
+    [data.insurance],
+  );
+  const insured = (vehicleId: string, i: number) => Boolean(insuredSets[vehicleId]?.has(startIdx + i));
   const vehicles = [...data.vehicles].sort((a, b) => (a.category === "saloon" ? 0 : 1) - (b.category === "saloon" ? 0 : 1));
 
   const cellOf = (vehicleId: string, plate: string, i: number): Cell => {
@@ -105,7 +111,7 @@ export default function DeskAccountSheet({ data, startMonth, onSaved }: { data: 
           <strong className="text-[16px]">Accountant&apos;s sheet</strong>
           <p className="text-[13px] text-[#595959]">
             Click any day to correct it. The bookings are not changed; the figures here, in Performance and in the report are.
-            Corrected days have a yellow border.
+            Corrected days have a yellow border. Days out on an insurance company booking are blue.
           </p>
         </div>
         <label className="flex items-center gap-2 text-sm">
@@ -154,7 +160,7 @@ export default function DeskAccountSheet({ data, startMonth, onSaved }: { data: 
                             onClick={() => open(v.id, i)}
                             className={
                               "block w-full rounded px-0.5 py-0.5 text-center leading-tight " +
-                              tone[c.status] +
+                              (c.status === "out" && insured(v.id, i) ? "bg-[#d2e3fc] text-[#0b3a8a]" : tone[c.status]) +
                               (c.fix ? " outline outline-2 outline-[#e0b400]" : "") +
                               (chosen ? " ring-2 ring-[#171717]" : "")
                             }

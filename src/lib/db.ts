@@ -2653,6 +2653,8 @@ export type PerformanceYear = {
   bookedAhead: { income: number; days: number; last: string | null };
   // The accountant's corrections in this year, already applied to days (except "ws", which the report adds).
   corrections: ReportCorrection[];
+  // insurance[vehicleId] = the day indexes (as in days) the vehicle was out on an insurance company booking
+  insurance: Record<string, number[]>;
 };
 
 export type ReportCorrection = {
@@ -2711,11 +2713,12 @@ export async function performanceYear(year: number): Promise<PerformanceYear> {
   const first = year + "-01-01";
   const last = year + "-12-31";
   const today = todayNairobi();
-  const result = await db.query<{ vehicle_id: string; pickup_on: string; return_on: string; days: number; hire_total: number; insurance_total: number; discount: number }>(
-    `SELECT vehicle_id, pickup_on::text, return_on::text, days, hire_total, insurance_total, discount
-     FROM bookings
-     WHERE status IN ('pending', 'confirmed') AND vehicle_id IS NOT NULL
-       AND pickup_on <= $2::date AND return_on >= $1::date`,
+  const result = await db.query<{ vehicle_id: string; pickup_on: string; return_on: string; days: number; hire_total: number; insurance_total: number; discount: number; insurance_job: boolean }>(
+    `SELECT b.vehicle_id, b.pickup_on::text, b.return_on::text, b.days, b.hire_total, b.insurance_total, b.discount,
+            (COALESCE(b.insurer, p.insurer) IS NOT NULL AND COALESCE(b.insurer, p.insurer) <> 'null'::jsonb) AS insurance_job
+     FROM bookings b LEFT JOIN bookings p ON p.id = b.parent_id
+     WHERE b.status IN ('pending', 'confirmed') AND b.vehicle_id IS NOT NULL
+       AND b.pickup_on <= $2::date AND b.return_on >= $1::date`,
     [first, last],
   );
   const records = await listVehicleRecords();
@@ -2729,6 +2732,8 @@ export async function performanceYear(year: number): Promise<PerformanceYear> {
     if (gone) yearFleet.push(gone);
   }
   for (const vehicle of yearFleet) days[vehicle.id] = Array.from({ length }, () => null);
+  // Days each vehicle was out on an insurance company booking (Homer, 10 Dec 2026), highlighted in Performance.
+  const insuranceDays: Record<string, Set<number>> = {};
   const start = Date.UTC(year, 0, 1);
   for (const row of result.rows) {
     const list = days[row.vehicle_id];
@@ -2741,6 +2746,7 @@ export async function performanceYear(year: number): Promise<PerformanceYear> {
       if (d > today || d < first || d > last) continue;
       const index = Math.round((Date.parse(d + "T00:00:00Z") - start) / 864e5);
       list[index] = Math.round(((list[index] || 0) + perDay) * 100) / 100;
+      if (row.insurance_job) (insuranceDays[row.vehicle_id] ||= new Set()).add(index);
     }
   }
   // The accountant's corrections (report_corrections), applied on top of the booked figures, up to today.
@@ -2804,6 +2810,10 @@ export async function performanceYear(year: number): Promise<PerformanceYear> {
       km: records[vehicle.id]?.km ?? null,
     })),
     days,
+    // Only days still counted as out after the accountant's corrections.
+    insurance: Object.fromEntries(
+      Object.entries(insuranceDays).map(([id, set]) => [id, Array.from(set).filter((i) => days[id]?.[i] !== null && days[id]?.[i] !== undefined).sort((a, b) => a - b)]),
+    ),
   };
 }
 

@@ -17,6 +17,8 @@ export type YearData = {
   days: Record<string, (number | null)[]>;
   bookedAhead?: BookedAhead;
   corrections?: ReportCorrection[];
+  // Day indexes (as in days) each vehicle was out on an insurance company booking (Homer, 10 Dec 2026).
+  insurance?: Record<string, number[]>;
 };
 
 // The accountant's corrections (Performance → Accountant's sheet). Already applied to days on the server, except ws.
@@ -44,9 +46,11 @@ export type MonthStats = {
   dim: number;
   reportDays: number; // days counted so far (all days for a past month, up to today for this month)
   perDay: { day: number; cars: number; income: number }[];
-  perVehicle: { v: PerfVehicle; days: number; income: number }[];
+  perVehicle: { v: PerfVehicle; days: number; income: number; insuranceDays: number; insuranceIncome: number }[];
   income: number;
   hireDays: number;
+  insuranceDays: number; // hire days on insurance company bookings
+  insuranceIncome: number;
   util: { saloon: number; suv: number; all: number };
   counts: { saloon: number; suv: number };
   targetIncome: number;
@@ -58,14 +62,19 @@ export function monthStats(data: YearData, month: number): MonthStats {
   const [ty, tm, td] = data.today.split("-").map(Number);
   const reportDays = data.year < ty || (data.year === ty && month < tm - 1) ? dim : data.year === ty && month === tm - 1 ? td : 0;
   const perDay = Array.from({ length: dim }, (_, i) => ({ day: i + 1, cars: 0, income: 0 }));
-  const perVehicle = data.vehicles.map((v) => ({ v, days: 0, income: 0 }));
+  const perVehicle = data.vehicles.map((v) => ({ v, days: 0, income: 0, insuranceDays: 0, insuranceIncome: 0 }));
   perVehicle.forEach((row) => {
     const list = data.days[row.v.id] || [];
+    const insured = new Set(data.insurance?.[row.v.id] || []);
     for (let i = 0; i < reportDays; i += 1) {
       const value = list[startIdx + i];
       if (value === null || value === undefined) continue;
       row.days += 1;
       row.income += value;
+      if (insured.has(startIdx + i)) {
+        row.insuranceDays += 1;
+        row.insuranceIncome += value;
+      }
       perDay[i].cars += 1;
       perDay[i].income += value;
     }
@@ -87,6 +96,8 @@ export function monthStats(data: YearData, month: number): MonthStats {
     perVehicle,
     income,
     hireDays,
+    insuranceDays: perVehicle.reduce((sum, row) => sum + row.insuranceDays, 0),
+    insuranceIncome: perVehicle.reduce((sum, row) => sum + row.insuranceIncome, 0),
     counts,
     util: {
       saloon: cap(counts.saloon) ? days.saloon / cap(counts.saloon) : NaN,
@@ -131,8 +142,9 @@ export function periodStats(byYear: Record<number, YearData>, from: string, to: 
   const today = years.map((year) => byYear[year].today).sort().at(-1) || base.today;
   const reportDays = dates.filter((iso) => iso <= today).length;
   const perDay = dates.map((iso) => ({ day: Number(iso.slice(8, 10)), cars: 0, income: 0 }));
-  const perVehicle = base.vehicles.map((v) => ({ v, days: 0, income: 0 }));
+  const perVehicle = base.vehicles.map((v) => ({ v, days: 0, income: 0, insuranceDays: 0, insuranceIncome: 0 }));
   perVehicle.forEach((row) => {
+    const insured = Object.fromEntries(years.map((year) => [year, new Set(byYear[year].insurance?.[row.v.id] || [])]));
     dates.forEach((iso, i) => {
       if (iso > today) return;
       const { year, index } = yearIndex(iso);
@@ -140,6 +152,10 @@ export function periodStats(byYear: Record<number, YearData>, from: string, to: 
       if (value === null || value === undefined) return;
       row.days += 1;
       row.income += value;
+      if (insured[year].has(index)) {
+        row.insuranceDays += 1;
+        row.insuranceIncome += value;
+      }
       perDay[i].cars += 1;
       perDay[i].income += value;
     });
@@ -161,6 +177,8 @@ export function periodStats(byYear: Record<number, YearData>, from: string, to: 
     perVehicle,
     income,
     hireDays,
+    insuranceDays: perVehicle.reduce((sum, row) => sum + row.insuranceDays, 0),
+    insuranceIncome: perVehicle.reduce((sum, row) => sum + row.insuranceIncome, 0),
     counts,
     util: {
       saloon: cap(counts.saloon) ? days.saloon / cap(counts.saloon) : NaN,

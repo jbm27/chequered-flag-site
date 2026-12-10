@@ -55,6 +55,8 @@ const FLEET_LIST: Omit<FleetVehicle, "make">[] = [
   { id: "v17", model: "Nissan Bluebird", plate: "KCC 874Y", category: "saloon", seats: 5, rate: 3500, addon: 1500 },
   { id: "v18", model: "Nissan Bluebird", plate: "KCE 254P", category: "saloon", seats: 5, rate: 3500, addon: 1500 },
   { id: "v19", model: "Nissan Bluebird", plate: "KCF 964M", category: "saloon", seats: 5, rate: 3500, addon: 1500 },
+  // Added 10 Dec 2026 (Homer). Its id is not "v" + a number, so it can never clash with a vehicle added on the desk.
+  { id: "kdy573m", model: "Toyota Hybrid", plate: "KDY 573M", category: "saloon", seats: 5, rate: 3500, addon: 1500 },
   { id: "v21", model: "Nissan X-Trail", plate: "KCD 327C", category: "suv", seats: 5, rate: 7500, addon: 2000 },
   { id: "v22", model: "Nissan X-Trail", plate: "KCS 356S", category: "suv", seats: 5, rate: 7500, addon: 2000 },
   { id: "v24", model: "Toyota Prado", plate: "KBP 406F", category: "4x4", seats: 5, rate: 13000, addon: 2000 },
@@ -68,11 +70,64 @@ const FLEET_LIST: Omit<FleetVehicle, "make">[] = [
   { id: "v33", model: "Toyota Land Cruiser", plate: "KAU 675F", category: "4x4", seats: 5, rate: 18000, addon: 2000 },
 ];
 
-export const FLEET: FleetVehicle[] = FLEET_LIST.map((vehicle) => ({
+// The vehicles in this list. Vehicles can also be added or removed on the desk (Vehicle records, Homer 8 Dec 2026):
+// those changes are stored in the fleet_changes table and applied with applyFleetChanges, so FLEET is the fleet in use.
+export const BASE_FLEET: FleetVehicle[] = FLEET_LIST.map((vehicle) => ({
   ...vehicle,
   make: vehicle.model,
   model: vehicle.category === "saloon" ? SALOON_MODEL : vehicle.model,
 }));
+
+export const FLEET: FleetVehicle[] = [...BASE_FLEET];
+
+// One row of fleet_changes: a vehicle added on the desk (added = true), or a vehicle from the list above that was
+// removed. removedAt is set while it is removed; "Put back" clears it.
+export type FleetChange = {
+  vehicleId: string;
+  added: boolean;
+  make: string;
+  model: string;
+  plate: string;
+  category: FleetVehicle["category"];
+  seats: number;
+  rate: number;
+  addon: number;
+  removedAt: string | null;
+};
+
+export function applyFleetChanges(changes: FleetChange[]) {
+  const removed = new Set(changes.filter((c) => c.removedAt).map((c) => c.vehicleId));
+  // A vehicle that is in the list above as well as added on the desk (same id or plate) is only counted once.
+  const plateKey = (plate: string) => plate.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const listed = new Set(BASE_FLEET.flatMap((v) => [v.id, plateKey(v.plate)]));
+  const added: FleetVehicle[] = changes
+    .filter((c) => c.added && !c.removedAt && !listed.has(c.vehicleId) && !listed.has(plateKey(c.plate)))
+    .map((c) => ({ id: c.vehicleId, model: c.model, make: c.make, plate: c.plate, category: c.category, seats: c.seats, rate: c.rate, addon: c.addon }));
+  const next = [...BASE_FLEET.filter((v) => !removed.has(v.id)), ...added];
+  FLEET.splice(0, FLEET.length, ...next);
+  // Removed vehicles stay findable by id, so their past bookings still show the plate.
+  KNOWN.clear();
+  for (const v of BASE_FLEET) KNOWN.set(v.id, v);
+  for (const c of changes.filter((c) => c.added)) {
+    KNOWN.set(c.vehicleId, { id: c.vehicleId, model: c.model, make: c.make, plate: c.plate, category: c.category, seats: c.seats, rate: c.rate, addon: c.addon });
+  }
+}
+
+const KNOWN = new Map<string, FleetVehicle>(BASE_FLEET.map((v) => [v.id, v]));
+
+// The models a vehicle added on the desk can join: it takes that model's price, cover rate, seats and photo.
+// A brand-new model (a new price and a new card on the website) is still added in the list above.
+export function joinableModels() {
+  const seen = new Map<string, FleetVehicle>();
+  for (const v of BASE_FLEET) if (!seen.has(v.model)) seen.set(v.model, v);
+  return Array.from(seen.values()).map((v) => ({
+    model: v.model,
+    category: v.category,
+    seats: v.seats,
+    rate: v.rate,
+    addon: v.addon,
+  }));
+}
 
 // The makes that are booked as "Saloon car" (older bookings may still name them).
 export const SALOON_MAKES = Array.from(new Set(FLEET_LIST.filter((v) => v.category === "saloon").map((v) => v.model)));
@@ -129,6 +184,7 @@ export function modelById(id: string) {
   return fleetModels().find((model) => model.id === id) || null;
 }
 
+// A vehicle in the fleet, or one removed from it (for past bookings and records).
 export function vehicleById(id: string) {
-  return FLEET.find((vehicle) => vehicle.id === id) || null;
+  return FLEET.find((vehicle) => vehicle.id === id) || KNOWN.get(id) || null;
 }

@@ -1,10 +1,12 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { addDays, balanceOf, dayNumber, exclusiveEnd, formatDay, ksh, todayNairobi, type PublicBookingResult, type StaffBooking, type VehicleCategory } from "../lib/hire";
+import { addDays, balanceOf, dayNumber, exclusiveEnd, formatDay, insurerAuthorised, ksh, todayNairobi, type PublicBookingResult, type StaffBooking, type VehicleCategory } from "../lib/hire";
 import DeskAddBooking from "./DeskAddBooking";
 import DeskEditBooking from "./DeskEditBooking";
+import DeskExtraVehicles from "./DeskExtraVehicles";
 import DeskVehicleEdit from "./DeskVehicleEdit";
+import DeskFleetManage, { RemoveVehicle } from "./DeskFleetManage";
 import DeskVehicleJobs from "./DeskVehicleJobs";
 import DeskMatchPayment from "./DeskMatchPayment";
 import DeskBell from "./DeskBell";
@@ -19,9 +21,11 @@ import { useCalendarScroll } from "./useCalendarScroll";
 import { bookingCodes, duplicateCodes, looksLikeMpesaCode, normaliseCode } from "../lib/payments";
 import DeskCustomers, { type LicenceOnFileRow } from "./DeskCustomers";
 import DeskPerformance from "./DeskPerformance";
-import { canManageDiscountCodes, canSeePerformance, canUseCalendarLink } from "../lib/access";
+import { canCorrectReport, canManageCompanies, canManageDiscountCodes, canManageFleet, canSetInvoiceNumbers, canSeePerformance, canUseCalendarLink } from "../lib/access";
 import DeskDocuments from "./DeskDocuments";
 import WorkshopHistory from "./WorkshopHistory";
+import { InvoiceNumberEditing, VehicleInvoices } from "./DeskInvoices";
+import DeskSourceStats from "./DeskSourceStats";
 import GateLog from "./GateLog";
 import DeskQuoteDelivery from "./DeskQuoteDelivery";
 
@@ -57,6 +61,8 @@ const WIN = 28;
 const PAID = { bg: "#137333", fg: "#ffffff" };
 const PART = { bg: "#feefc3", fg: "#5f4400" };
 const UNPAID = { bg: "#c5221f", fg: "#ffffff" };
+// Insurance company bookings (Homer, 10 Dec 2026): blue until paid in full and confirmed, then green.
+const INSURER = { bg: "#1a56c4", fg: "#ffffff" };
 const BUFFER = "#c4c7c5";
 
 const CHIP_PAID: Chip = { label: "Paid in full", bg: "#137333", fg: "#ffffff", bd: "#137333" };
@@ -65,6 +71,7 @@ const CHIP_CODE: Chip = { label: "Payment code to check", bg: "#e8f0fe", fg: "#1
 const CHIP_LATE: Chip = { label: "Unpaid, pick-up reached", bg: "#c5221f", fg: "#ffffff", bd: "#c5221f" };
 const CHIP_PART: Chip = { label: "Part paid", bg: "#feefc3", fg: "#5f4400", bd: "#f9d46b" };
 const CHIP_QUOTE: Chip = { label: "Quote, not held", bg: "#e8def8", fg: "#3c1f7a", bd: "#cdb9f0" };
+const CHIP_INSURER: Chip = { label: "Insurance, awaiting payment", bg: "#1a56c4", fg: "#ffffff", bd: "#1a56c4" };
 const CHIP_CLOSED: Chip = { label: "Closed", bg: "#e8eaed", fg: "#3c4043", bd: "#dadce0" };
 
 const TYPES = [
@@ -185,6 +192,7 @@ function chipFor(booking: StaffBooking, today: string): Chip {
   if (booking.status === "confirmed") return part ? { ...CHIP_PART, label: "Balance owed" } : CHIP_PAID;
   if (booking.status === "quote") return CHIP_QUOTE;
   if (booking.status === "cancelled") return CHIP_CLOSED;
+  if (booking.insurer) return part ? { ...CHIP_INSURER, label: "Insurance, part paid" } : CHIP_INSURER;
   if (booking.pickup <= today) return part ? { ...CHIP_PART, label: "Balance owed, pick-up reached" } : CHIP_LATE;
   const hold = holdInfo(booking);
   if (hold.flagged) return { ...CHIP_LATE, label: "Unpaid for " + (hold.hours >= 48 ? Math.floor(hold.hours / 24) + " days" : "24h+") };
@@ -279,11 +287,14 @@ export default function HireDesk() {
   const [hideIdle, setHideIdle] = useState(true);
   const [calQuery, setCalQuery] = useState("");
   const [tableFilter, setTableFilter] = useState<(typeof TABLE_FILTERS)[number]["id"]>("pending");
+  // Where the booking was made (Homer, 8 Dec 2026): on the website, or added on the back end (the desk).
+  const [tableSource, setTableSource] = useState<"all" | "website" | "desk">("all");
   const [tableQuery, setTableQuery] = useState("");
   const [payQuery, setPayQuery] = useState("");
   const [scheduleQuery, setScheduleQuery] = useState("");
   const [hover, setHover] = useState<{ id: string; left: number; top: number; bottom: number } | null>(null);
   const [vehQuery, setVehQuery] = useState("");
+  const [fleetVersion, setFleetVersion] = useState(0);
   const [vehType, setVehType] = useState<(typeof TYPES)[number]["id"]>("all");
   const [vehOpen, setVehOpen] = useState<Record<string, boolean>>({});
   const [vehEditing, setVehEditing] = useState("");
@@ -552,7 +563,9 @@ export default function HireDesk() {
   }, [hover]);
 
   function pick(id: string) {
-    setSelectedId(id);
+    // A replacement or extra car's bar opens its main booking.
+    const main = bookings.find((b) => b.extraVehicles?.some((x) => x.id === id));
+    setSelectedId(main ? main.id : id);
     setEditingId("");
     setDetailOpen(true);
     window.setTimeout(() => {
@@ -571,12 +584,39 @@ export default function HireDesk() {
     () => bookings.filter((booking) => (booking.status === "pending" || booking.status === "confirmed") && booking.vehicleId),
     [bookings],
   );
+  // The calendar, vehicle cards and availability also show each booking's replacement and extra cars (Homer,
+  // 10 Dec 2026), as bars of their own that open the main booking. Counts and lists use holds.
+  const carHolds = useMemo(
+    () => [
+      ...holds,
+      ...holds.flatMap((b) =>
+        (b.extraVehicles || []).map(
+          (x): StaffBooking => ({
+            ...b,
+            id: x.id,
+            vehicleId: x.vehicleId,
+            plate: x.plate,
+            model: x.model,
+            pickup: x.pickup,
+            returnOn: x.returnOn,
+            pickTime: x.pickTime,
+            retTime: x.retTime,
+            days: x.days,
+            customerName: b.customerName + " (" + (x.note && !x.note.startsWith("Added by") ? "replacement" : "extra car") + ")",
+            extraVehicles: [],
+            parentId: b.id,
+          }),
+        ),
+      ),
+    ],
+    [holds],
+  );
   // A vehicle is flagged once a hire's return time has passed and its record has not been saved since.
   const nowMs = Date.now();
   const backFromHire = new Map<string, { booking: StaffBooking; at: number }>();
   for (const vehicle of fleet) {
     let last: { booking: StaffBooking; at: number } | null = null;
-    for (const booking of holds) {
+    for (const booking of carHolds) {
       if (booking.vehicleId !== vehicle.id) continue;
       const at = Date.parse(booking.returnOn + "T" + booking.retTime + ":00+03:00");
       if (Number.isFinite(at) && at <= nowMs && (!last || at > last.at)) last = { booking, at };
@@ -641,7 +681,7 @@ export default function HireDesk() {
   const calRows = fleet
     .filter((vehicle) => type === "all" || vehicle.category === type)
     .map((vehicle) => {
-      const mine = holds.filter((booking) => booking.vehicleId === vehicle.id);
+      const mine = carHolds.filter((booking) => booking.vehicleId === vehicle.id);
       const busy = mine.some((booking) => {
         const start = num(booking.pickup);
         const end = num(lastHireDay(booking.pickup, booking.returnOn));
@@ -741,7 +781,7 @@ export default function HireDesk() {
     const counts = availDays.map((day) => {
       const iso = isoOf(day.n);
       const busy = ids.filter((id) =>
-        holds.some((booking) => booking.vehicleId === id && booking.pickup <= iso && iso < exclusiveEnd(booking.pickup, booking.returnOn)),
+        carHolds.some((booking) => booking.vehicleId === id && booking.pickup <= iso && iso < exclusiveEnd(booking.pickup, booking.returnOn)),
       ).length;
       return ids.length - busy;
     });
@@ -758,6 +798,7 @@ export default function HireDesk() {
   };
   const tableRows = bookings
     .filter((b) => tableFilter === "all" || b.status === tableFilter)
+    .filter((b) => tableSource === "all" || (b.source === "desk" ? "desk" : "website") === tableSource)
     .filter((b) => matches(tableQuery, [b.customerName, b.reference, b.model, b.plate, b.phone, chipFor(b, today).label]))
     .sort((a, b) => a.pickup.localeCompare(b.pickup));
 
@@ -768,7 +809,7 @@ export default function HireDesk() {
     .sort((a, b) => (a.status === b.status ? b.createdAt.localeCompare(a.createdAt) : a.status === "pending" ? -1 : 1));
 
   // Schedule
-  const schedule = holds
+  const schedule = carHolds
     .flatMap((booking) => {
       const vehicle = booking.vehicleId ? fleetById[booking.vehicleId] : null;
       const name = vehicle ? vehicle.plate + " " + (vehicle.make || vehicle.model) : booking.model;
@@ -790,7 +831,7 @@ export default function HireDesk() {
     .filter((vehicle) => !vehFlagOnly || backFromHire.has(vehicle.id))
     .filter((vehicle) => matches(vehQuery, [vehicle.model, vehicle.make, vehicle.plate, vehicle.year ? String(vehicle.year) : ""]))
     .map((vehicle) => {
-      const mine = holds
+      const mine = carHolds
         .filter((booking) => booking.vehicleId === vehicle.id)
         .sort((a, b) => a.pickup.localeCompare(b.pickup));
       const now = mine.find((booking) => booking.pickup <= today && lastHireDay(booking.pickup, booking.returnOn) >= today) || null;
@@ -1022,6 +1063,7 @@ export default function HireDesk() {
   const collectedPct = paidTotal + awaitingTotal ? Math.round((paidTotal / (paidTotal + awaitingTotal)) * 100) : 0;
 
   return (
+    <InvoiceNumberEditing.Provider value={canSetInvoiceNumbers(signedIn)}>
     <div className="bg-[#f7f7f5] text-[15px] leading-normal text-[#171717]">
       <DeskHeader today={today}>
         <span className="text-sm text-[#595959]">Signed in as {signedIn}</span>
@@ -1103,7 +1145,7 @@ export default function HireDesk() {
         )}
 
         {showAdd && fleet.length > 0 && (
-          <DeskAddBooking fleet={fleet} holds={holds} onDone={bookingAdded} onClose={() => setShowAdd(false)} />
+          <DeskAddBooking fleet={fleet} holds={carHolds} onDone={bookingAdded} onClose={() => setShowAdd(false)} />
         )}
 
         {showTeam && (
@@ -1359,6 +1401,7 @@ export default function HireDesk() {
                 <Legend bg={PAID.bg} h={16} label="Paid in full" />
                 <Legend bg={PART.bg} h={16} label="Part paid" />
                 <Legend bg={UNPAID.bg} h={16} label="Not paid yet" />
+                <Legend bg={INSURER.bg} h={16} label="Insurance company, not paid yet" />
                 <span className="inline-flex items-center gap-1.5">
                   <span aria-hidden="true" className="inline-block h-4 w-6 rounded border-2 border-dashed border-[#171717]" />
                   ⇄ Approved overlap on the same vehicle
@@ -1428,7 +1471,8 @@ export default function HireDesk() {
                           const gap = lanes > 1 ? 12 : 4;
                           const fullyPaid = balanceOf(booking) === 0 && (booking.status === "confirmed" || booking.amountPaid > 0);
                           const partPaid = !fullyPaid && booking.amountPaid > 0;
-                          const pal = fullyPaid ? PAID : partPaid ? PART : UNPAID;
+                          const insurerOwes = Boolean(booking.insurer) && !(fullyPaid && booking.status === "confirmed");
+                          const pal = insurerOwes ? INSURER : fullyPaid ? PAID : partPaid ? PART : UNPAID;
                           const parts: React.ReactNode[] = [];
                           // The bar fills the pick-up day through the drop-off day.
                           const hire = bufferBox(start, end - start);
@@ -1457,6 +1501,7 @@ export default function HireDesk() {
                                   }}
                                 >
                                   {booking.overlapApproved ? "⇄ " : ""}
+                                  {booking.insurer ? booking.insurer.company + " · " : ""}
                                   {booking.customerName}
                                   {fullyPaid ? "" : partPaid ? " · part paid" : " · unpaid"}
                                 </button>
@@ -1695,11 +1740,23 @@ export default function HireDesk() {
                 key={selected.id}
                 booking={selected}
                 fleet={fleet}
-                holds={holds}
+                holds={carHolds}
                 onClose={() => setEditingId("")}
                 onSaved={async () => {
                   setEditingId("");
                   setNotice(selected.reference + " updated.");
+                  await loadBookings();
+                }}
+              />
+            )}
+            {detailOpen && (
+              <DeskExtraVehicles
+                key={"x" + selected.id}
+                booking={selected}
+                fleet={fleet}
+                holds={carHolds}
+                onChanged={async (message) => {
+                  setNotice(message);
                   await loadBookings();
                 }}
               />
@@ -1750,11 +1807,11 @@ export default function HireDesk() {
                         ? selected.plate + " " + (fleet.find((v) => v.id === selected.vehicleId)?.make || selected.model)
                         : selected.model + " (not assigned yet)"}
                     </strong>
-                    {(selected.overlapApproved || clashesFor(selected.vehicleId || "", selected.pickup, selected.returnOn, holds, selected.id).length > 0) && (
+                    {(selected.overlapApproved || clashesFor(selected.vehicleId || "", selected.pickup, selected.returnOn, carHolds, selected.id).length > 0) && (
                       <span className="mt-1 block rounded-lg border border-[#f1a9a3] bg-[#fce8e6] px-2 py-1 text-xs text-[#5c0b0b]">
                         <strong>⇄ {selected.overlapApproved ? "Approved overlap" : "Shares this vehicle"}</strong>
                         {(() => {
-                          const others = clashesFor(selected.vehicleId || "", selected.pickup, selected.returnOn, holds, selected.id);
+                          const others = clashesFor(selected.vehicleId || "", selected.pickup, selected.returnOn, carHolds, selected.id);
                           return others.length ? " with " + others.map((b) => b.reference + " (" + b.customerName + ")").join(", ") : " (no longer overlapping)";
                         })()}
                         <span className="block">
@@ -1767,7 +1824,7 @@ export default function HireDesk() {
                       key={selected.id + ":" + (selected.vehicleId || "")}
                       booking={selected}
                       fleet={fleet}
-                      holds={holds}
+                      holds={carHolds}
                       onSaved={async (text) => {
                         setMessage("");
                         setNotice(text);
@@ -1850,6 +1907,19 @@ export default function HireDesk() {
                       </span>
                     )}
                   </Row>
+                  {selected.insurer && (
+                    <Row label="Insurance company">
+                      <strong>{selected.insurer.company}</strong>
+                      {selected.insurer.claimRef ? " · claim " + selected.insurer.claimRef : ""}
+                      <span className={"block text-xs font-bold " + (insurerAuthorised(selected.insurer) ? "text-[#5f4400]" : "text-[#a50e0e]")}>
+                        {insurerAuthorised(selected.insurer)
+                          ? "Authorised by " + selected.insurer.authorisedBy + " (" + selected.insurer.company + "), " +
+                            (selected.amountPaid >= selected.total ? "paid" : "awaiting payment")
+                          : "Waiting for the company's authorisation"}
+                        {selected.invoiceNumber ? " · invoice #" + selected.invoiceNumber : ""}
+                      </span>
+                    </Row>
+                  )}
                   {selected.status !== "cancelled" && (
                     <Row label={(selected.discount || 0) > 0 ? "" : "Discount"}>
                       <DeskDiscount
@@ -2073,7 +2143,8 @@ export default function HireDesk() {
           </div>
           {open.table && (
             <>
-              <div className="mb-3.5">
+              <DeskSourceStats refreshKey={bookings.map((b) => b.id + b.status).join()} />
+              <div className="mb-3.5 flex flex-wrap items-center gap-3">
                 <input
                   type="text"
                   aria-label="Search customer, vehicle or status"
@@ -2082,6 +2153,19 @@ export default function HireDesk() {
                   placeholder="Search customer, vehicle or status"
                   className={search}
                 />
+                <label className="flex items-center gap-2 text-sm font-semibold">
+                  Booked through
+                  <select
+                    id="tableSource"
+                    value={tableSource}
+                    onChange={(e) => setTableSource(e.target.value as "all" | "website" | "desk")}
+                    className="min-h-[40px] rounded-lg border border-[#dadce0] bg-white px-3 text-sm"
+                  >
+                    <option value="all">Website and back end</option>
+                    <option value="website">Website only</option>
+                    <option value="desk">Back end only</option>
+                  </select>
+                </label>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[860px] border-collapse text-left text-sm">
@@ -2106,6 +2190,7 @@ export default function HireDesk() {
                         <td className="px-2 py-2.5">
                           {booking.customerName}
                           <span className="block text-xs text-[#595959]">{booking.phone || "No phone"}</span>
+                          <SourceTag source={booking.source} />
                         </td>
                         <td className="px-2 py-2.5">
                           {short(booking.pickup)}, {booking.pickTime}
@@ -2304,6 +2389,12 @@ export default function HireDesk() {
                 setNotice("Licence on file removed for " + who + ".");
                 await loadBookings();
               }}
+              canSetInvoiceNumbers={canSetInvoiceNumbers(signedIn)}
+              canManageCompanies={canManageCompanies(signedIn)}
+              onChanged={async (message) => {
+                setNotice(message);
+                await loadBookings();
+              }}
             />}
         </section>
 
@@ -2315,7 +2406,7 @@ export default function HireDesk() {
               Income, hire days and utilisation by month and by vehicle, against the 70% target. Only you and James can
               see this section.
             </p>
-            {open.performance && <DeskPerformance today={today} />}
+            {open.performance && <DeskPerformance today={today} canCorrect={canCorrectReport(signedIn)} />}
           </section>
         )}
 
@@ -2381,6 +2472,15 @@ export default function HireDesk() {
                   {allVehOpen ? "Close all records" : "Open all records"}
                 </button>
               </div>
+              {canManageFleet(signedIn) && (
+                <DeskFleetManage
+                  version={fleetVersion}
+                  onChanged={async (message) => {
+                    setNotice(message);
+                    await loadBookings();
+                  }}
+                />
+              )}
               <div className="grid gap-2.5 [grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr))]">
                 {vehCards.map(({ vehicle, now, next }) => {
                   const isOpen = Boolean(vehOpen[vehicle.id]);
@@ -2495,11 +2595,29 @@ export default function HireDesk() {
                             )}
                           </Row>
                           <WorkshopHistory vehicleId={vehicle.id} className="mt-3" />
+                          <VehicleInvoices
+                            vehicleId={vehicle.id}
+                            refresh={bookings
+                              .filter((b) => b.vehicleId === vehicle.id && b.invoiceNumber)
+                              .map((b) => b.invoiceNumber + "v" + (b.invoiceVersion || 1))
+                              .join(",")}
+                          />
                           <div className="mt-1.5">
                             <button type="button" onClick={() => setVehEditing(vehicle.id)} className={back ? btnDark : btnLight}>
                               {back ? "Update record" : "Edit record"}
                             </button>
                           </div>
+                          {canManageFleet(signedIn) && (
+                            <RemoveVehicle
+                              vehicle={vehicle}
+                              booked={Boolean(now || next)}
+                              onRemoved={async (message) => {
+                                setNotice(message);
+                                setFleetVersion((n) => n + 1);
+                                await loadBookings();
+                              }}
+                            />
+                          )}
                           <DeskVehicleJobs
                             vehicleId={vehicle.id}
                             plate={vehicle.plate}
@@ -2642,6 +2760,7 @@ export default function HireDesk() {
       </div>
       {hover && <HoverCard hover={hover} booking={bookings.find((b) => b.id === hover.id) || null} fleetById={fleetById} today={today} />}
     </div>
+    </InvoiceNumberEditing.Provider>
   );
 }
 
@@ -2775,5 +2894,20 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
       <span className="text-[#595959]">{label}</span>
       <span className="min-w-0">{children}</span>
     </div>
+  );
+}
+
+// "Website" (blue) or "Back end" (grey): where the booking was made.
+function SourceTag({ source }: { source?: "website" | "desk" }) {
+  const desk = source === "desk";
+  return (
+    <span
+      className={
+        "mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] font-bold " +
+        (desk ? "bg-[#ecece8] text-[#3c3c3c]" : "bg-[#e3eefd] text-[#174ea6]")
+      }
+    >
+      {desk ? "Back end" : "Website"}
+    </span>
   );
 }

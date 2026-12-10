@@ -10,6 +10,8 @@ import ReviewPrompt, { rememberForReview, reviewUrl, skipReview } from "./Review
 import { mpesaCodeHint } from "../lib/payments";
 import { LicencePicker, SignatureBox } from "./CheckoutDocuments";
 import { buildBookingPdf, downloadPdf, loadPdfLogo, type BookingPdfData } from "../lib/bookingPdf";
+import { buildInvoicePdf, invoiceFileName, invoiceFromBooking } from "../lib/invoicePdf";
+import type { StaffBooking } from "../lib/hire";
 import Marked, { ReviewKey } from "./Marked";
 import { SHOW_REVIEW_CHANGES } from "../lib/review";
 import {
@@ -1019,6 +1021,51 @@ export default function HireBooking({ modelCount = 9 }: { modelCount?: number })
                     <PaymentDetails reference={result.reference} />
                   </div>
                 )}
+                {result.proformaNumber ? (
+                  <div className="mx-auto mb-[18px] max-w-[520px] rounded-lg border border-[#dadce0] bg-white p-4 text-left">
+                    <strong className="block">Pro-forma invoice #{result.proformaNumber}</strong>
+                    <p className="mt-1 text-[13px] text-[#595959]">
+                      For your records or your company&apos;s accounts. The final invoice is issued when you collect the vehicle.
+                    </p>
+                    <button
+                      type="button"
+                      data-download-proforma
+                      onClick={async () => {
+                        // The pro-forma, made from what the booking desk saved (same layout as the desk's invoices).
+                        const booking = {
+                          id: "",
+                          reference: result.reference,
+                          customerName: result.customerName || "",
+                          email: result.email,
+                          phone: result.phone,
+                          model: result.model,
+                          plate: "",
+                          pickup: result.pickup,
+                          returnOn: result.returnOn,
+                          pickTime: result.pickTime,
+                          retTime: result.retTime,
+                          days: result.days,
+                          hireTotal: result.hireTotal,
+                          insuranceTotal: result.insuranceTotal,
+                          deliveryFee: result.deliveryFee,
+                          discount: result.discount || 0,
+                          total: result.total,
+                          amountPaid: 0,
+                          insurer: null,
+                          proformaNumber: result.proformaNumber,
+                          proformaDate: result.proformaDate,
+                        } as unknown as StaffBooking;
+                        downloadPdf(
+                          buildInvoicePdf(invoiceFromBooking(booking, result.model, await loadPdfLogo(), "proforma")),
+                          invoiceFileName(result.proformaNumber || 0, result.reference, true),
+                        );
+                      }}
+                      className={btnLight + " mt-3"}
+                    >
+                      Download pro-forma invoice
+                    </button>
+                  </div>
+                ) : null}
                 {pdfData && pdfData.reference === result.reference ? (
                   <div className="mx-auto mb-[18px] max-w-[520px] rounded-lg border-2 border-[#171717] bg-white p-4 text-left">
                     <strong className="block">Your booking PDF</strong>

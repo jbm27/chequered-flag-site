@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { mpesaCodeHint } from "../lib/payments";
 import DeskDrivers, { driversPayload, driversProblem, type DriverRow } from "./DeskDrivers";
 import PinPicker from "./PinPicker";
+import { BookingKind, ClaimVehicle, CustomerNameInput, InsuranceSection, InsurerAuthorisation, InsurerCompany } from "./DeskInsurerFields";
 import {
   dayNumber,
   exclusiveEnd,
@@ -17,6 +18,7 @@ import {
   PICKUP_LOCATIONS,
   pinsFromDetail,
   type Pin,
+  type InsurerDetails,
   type StaffBooking,
   type VehicleCategory,
 } from "../lib/hire";
@@ -107,10 +109,12 @@ export default function DeskEditBooking({
   const [name, setName] = useState(booking.customerName);
   const [phone, setPhone] = useState(booking.phone);
   const [email, setEmail] = useState(booking.email);
+  const [customerPin, setCustomerPin] = useState(booking.customerPin || "");
   const [insure, setInsure] = useState(booking.insuranceTotal > 0);
   const [oohNote, setOohNote] = useState(booking.oohNote);
   const [mpesaCode, setMpesaCode] = useState(booking.mpesaCode);
   const [paidSoFar, setPaidSoFar] = useState(String(booking.amountPaid || 0));
+  const [insurer, setInsurer] = useState<InsurerDetails | null>(booking.insurer || null);
   const [staffNote, setStaffNote] = useState(editableNote(booking.staffNote));
   const isQuote = booking.status === "quote";
   const mode = booking.deliveryMode || (booking.deliverySummary.startsWith("Collect at") ? "none" : "deliver");
@@ -254,6 +258,8 @@ export default function DeskEditBooking({
           oohNote,
           mpesaCode,
           staffNote,
+          insurer,
+          customerPin: insurer ? "" : customerPin,
           deliveryFee: feeEditable ? feeShown : undefined,
           amountPaid: paidText || "0",
           hireTotal: !isQuote && hireTouched ? String(hireTotal) : "",
@@ -280,22 +286,7 @@ export default function DeskEditBooking({
     }
   }
 
-  return (
-    <div className="mt-4 rounded-xl border-2 border-[#171717] bg-white p-4 sm:p-5">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h3 className="text-lg font-bold">Edit {booking.reference}</h3>
-          <p className="mt-0.5 max-w-[640px] text-[13px] text-[#595959]">
-            Correct any details, including the price, the waiver and where the vehicle is picked up and dropped off.
-            If you change the dates or model, the desk checks a vehicle is free and recalculates the standard price.
-            The payment status stays the same. Update "Paid so far" when the customer pays part of the balance.
-          </p>
-        </div>
-        <button type="button" onClick={onClose} className={btnLight}>
-          Cancel
-        </button>
-      </div>
-
+  const vehicleBlock = (
       <div className="mt-3.5 grid gap-3.5 [grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr))]">
         <div>
           <label htmlFor="ebModel" className={label}>
@@ -354,11 +345,30 @@ export default function DeskEditBooking({
             </select>
           </div>
         </div>
+      </div>
+  );
+  const customerBlock = (
+      <div className="mt-3.5 grid gap-3.5 [grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr))]">
         <div>
           <label htmlFor="ebName" className={label}>
-            Customer name
+            {insurer ? "Driver taking the car" : "Customer name"}
           </label>
-          <input id="ebName" value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" className={input} />
+          {insurer ? (
+            <input id="ebName" value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" className={input} />
+          ) : (
+            <CustomerNameInput
+              id="ebName"
+              value={name}
+              onChange={setName}
+              onPick={(c) => {
+                setName(c.name);
+                setPhone(c.phone || phone);
+                setEmail(c.email || email);
+                setCustomerPin(c.kraPin || customerPin);
+              }}
+              className={input}
+            />
+          )}
         </div>
         <div>
           <label htmlFor="ebPhone" className={label}>
@@ -372,27 +382,18 @@ export default function DeskEditBooking({
           </label>
           <input id="ebEmail" type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="off" className={input} />
         </div>
-        <div>
-          <label htmlFor="ebMpesa" className={label}>
-            M-Pesa code (optional)
-          </label>
-          <input id="ebMpesa" value={mpesaCode} onChange={(e) => setMpesaCode(e.target.value)} className={input} />
-          {mpesaCodeHint(mpesaCode) && <p className="mt-1 text-xs font-bold text-[#7a3e00]">{mpesaCodeHint(mpesaCode)}</p>}
-        </div>
-        <div>
-          <label htmlFor="ebPaid" className={label}>
-            Paid so far, KSh
-          </label>
-          <input id="ebPaid" inputMode="numeric" value={paidSoFar} onChange={(e) => setPaidSoFar(e.target.value)} className={input} />
-        </div>
-        <div className="sm:col-span-2">
-          <label htmlFor="ebNote" className={label}>
-            Note for the file
-          </label>
-          <input id="ebNote" value={staffNote} onChange={(e) => setStaffNote(e.target.value)} className={input} />
-        </div>
+        {!insurer && (
+          <div>
+            <label htmlFor="ebPin" className={label}>
+              Company KRA PIN (optional, for the invoice)
+            </label>
+            <input id="ebPin" value={customerPin} onChange={(e) => setCustomerPin(e.target.value.toUpperCase())} placeholder="e.g. P051234567C" className={input} />
+          </div>
+        )}
       </div>
-
+  );
+  const oohBlock = (
+    <>
       {hours.any && (
         <div className="mt-3.5 rounded-lg border border-[#f3d57a] bg-[#fef7e0] p-3 text-sm text-[#5f4b00]">
           {hours.pick && (
@@ -412,6 +413,10 @@ export default function DeskEditBooking({
         </div>
       )}
 
+    </>
+  );
+  const placesBlock = (
+    <>
       {/* Pick-up and drop-off */}
       <div className="mt-3.5 rounded-lg border border-[#e5e5e5] bg-[#fafaf8] p-3.5">
         <div className="flex flex-wrap items-start justify-between gap-2">
@@ -471,6 +476,79 @@ export default function DeskEditBooking({
             )}
           </div>
         )}
+      </div>
+
+    </>
+  );
+
+  return (
+    <div className="mt-4 rounded-xl border-2 border-[#171717] bg-white p-4 sm:p-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="text-lg font-bold">Edit {booking.reference}</h3>
+          <p className="mt-0.5 max-w-[640px] text-[13px] text-[#595959]">
+            Correct any details, including the price, the waiver and where the vehicle is picked up and dropped off.
+            If you change the dates or model, the desk checks a vehicle is free and recalculates the standard price.
+            The payment status stays the same. Update "Paid so far" when the customer pays part of the balance.
+          </p>
+        </div>
+        <button type="button" onClick={onClose} className={btnLight}>
+          Cancel
+        </button>
+      </div>
+
+      <div className="mt-3.5">
+        <BookingKind idPrefix={"ebIns" + booking.id.slice(0, 6)} value={insurer} onChange={setInsurer} />
+      </div>
+      {insurer ? (
+        <div data-insurance-page className="mt-3.5 grid gap-3 rounded-xl border-2 border-[#1a56c4] bg-[#f4f8fe] p-3 sm:p-3.5">
+          <InsuranceSection n={1} title="Insurance company">
+            <InsurerCompany idPrefix={"ebIns" + booking.id.slice(0, 6)} value={insurer} onChange={setInsurer} />
+          </InsuranceSection>
+          <InsuranceSection n={2} title="Their customer's vehicle (the claim)" note="The insured's own car, the one being repaired.">
+            <ClaimVehicle idPrefix={"ebIns" + booking.id.slice(0, 6)} value={insurer} onChange={setInsurer} />
+          </InsuranceSection>
+          <InsuranceSection n={3} title="Our vehicle">
+            {vehicleBlock}
+            {oohBlock}
+            {placesBlock}
+          </InsuranceSection>
+          <InsuranceSection n={4} title="Driver taking the car">
+            {customerBlock}
+          </InsuranceSection>
+          <InsuranceSection n={5} title="Authorised by the company">
+            <InsurerAuthorisation idPrefix={"ebIns" + booking.id.slice(0, 6)} value={insurer} onChange={setInsurer} />
+          </InsuranceSection>
+        </div>
+      ) : (
+        <>
+          {vehicleBlock}
+          {customerBlock}
+          {oohBlock}
+          {placesBlock}
+        </>
+      )}
+
+      <div className="mt-3.5 grid gap-3.5 [grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr))]">
+        <div>
+          <label htmlFor="ebMpesa" className={label}>
+            M-Pesa code (optional)
+          </label>
+          <input id="ebMpesa" value={mpesaCode} onChange={(e) => setMpesaCode(e.target.value)} className={input} />
+          {mpesaCodeHint(mpesaCode) && <p className="mt-1 text-xs font-bold text-[#7a3e00]">{mpesaCodeHint(mpesaCode)}</p>}
+        </div>
+        <div>
+          <label htmlFor="ebPaid" className={label}>
+            Paid so far, KSh
+          </label>
+          <input id="ebPaid" inputMode="numeric" value={paidSoFar} onChange={(e) => setPaidSoFar(e.target.value)} className={input} />
+        </div>
+        <div className="sm:col-span-2">
+          <label htmlFor="ebNote" className={label}>
+            Note for the file
+          </label>
+          <input id="ebNote" value={staffNote} onChange={(e) => setStaffNote(e.target.value)} className={input} />
+        </div>
       </div>
 
       {/* Price */}

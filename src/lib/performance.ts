@@ -16,7 +16,76 @@ export type YearData = {
   vehicles: PerfVehicle[];
   days: Record<string, (number | null)[]>;
   bookedAhead?: BookedAhead;
+  corrections?: ReportCorrection[];
+  // Day indexes (as in days) each vehicle was out on an insurance company booking (Homer, 10 Dec 2026).
+  insurance?: Record<string, number[]>;
+  ledger?: LedgerRow[];
+  invoicingStart?: string | null;
 };
+
+// One held or paid hire, for Invoiced / Earned, not invoiced yet. to is the day after the last hire day.
+export type LedgerRow = { id: string; from: string; to: string; perDay: number; amount: number; invoiceDate: string | null; insurance: boolean };
+
+// Invoiced in a period, and earned but not invoiced yet at its end (Homer, 10 Dec 2026). Performance counts income
+// on each day a car is out; the accounts count it when the invoice is raised, and insurance companies are invoiced
+// when the car comes back, so a hire over a month end is in different months. These two figures explain the gap.
+// Both use the hire and waiver charges after any discount, net of VAT, like the income (delivery is left out).
+export type InvoiceStats = {
+  invoiced: number;
+  invoicedCount: number;
+  unbilled: number;
+  unbilledDays: number;
+  unbilledCount: number;
+  unbilledInsurance: number;
+  asOf: string; // the period's end, or today if sooner
+  invoicingStart: string | null;
+};
+
+export function invoiceStats(byYear: Record<number, YearData>, from: string, to: string): InvoiceStats | null {
+  const years = Array.from(new Set(datesInPeriod(from, to).map((iso) => Number(iso.slice(0, 4)))));
+  if (!years.length || years.some((year) => !byYear[year])) return null;
+  const today = years.map((year) => byYear[year].today).sort().at(-1) || to;
+  const asOf = to < today ? to : today;
+  const rows = new Map<string, LedgerRow>();
+  let invoicingStart: string | null = null;
+  for (const year of years) {
+    for (const row of byYear[year].ledger || []) rows.set(row.id, row);
+    invoicingStart = invoicingStart || byYear[year].invoicingStart || null;
+  }
+  const result: InvoiceStats = { invoiced: 0, invoicedCount: 0, unbilled: 0, unbilledDays: 0, unbilledCount: 0, unbilledInsurance: 0, asOf, invoicingStart };
+  const counted = new Set<string>();
+  rows.forEach((row) => {
+    if (row.invoiceDate && row.invoiceDate >= from && row.invoiceDate <= to) {
+      result.invoiced += row.amount;
+      result.invoicedCount += 1;
+    }
+    if (row.invoiceDate && row.invoiceDate <= asOf) return;
+    let days = 0;
+    for (let d = row.from; d < row.to && d <= asOf; d = addDays(d, 1)) days += 1;
+    if (!days) return;
+    result.unbilled += row.perDay * days;
+    result.unbilledDays += days;
+    if (row.insurance) result.unbilledInsurance += row.perDay * days;
+    counted.add(row.id);
+  });
+  result.unbilledCount = counted.size;
+  return result;
+}
+
+// The accountant's corrections (Performance → Accountant's sheet). Already applied to days on the server, except ws.
+export type ReportCorrection = {
+  vehicleId: string;
+  day: string;
+  status: "in" | "out" | "ws" | null;
+  income: number | null;
+  comment: string;
+  by: string;
+  at: string;
+  booked: { out: boolean; income: number | null };
+};
+
+// Workshop days per number plate (ISO dates), from the workshop system. "unavailable" when some cars could not be read.
+export type WorkshopDays = { state: "ok" | "unavailable"; byPlate: Record<string, string[] | null> };
 
 export const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 export const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -28,9 +97,11 @@ export type MonthStats = {
   dim: number;
   reportDays: number; // days counted so far (all days for a past month, up to today for this month)
   perDay: { day: number; cars: number; income: number }[];
-  perVehicle: { v: PerfVehicle; days: number; income: number }[];
+  perVehicle: { v: PerfVehicle; days: number; income: number; insuranceDays: number; insuranceIncome: number }[];
   income: number;
   hireDays: number;
+  insuranceDays: number; // hire days on insurance company bookings
+  insuranceIncome: number;
   util: { saloon: number; suv: number; all: number };
   counts: { saloon: number; suv: number };
   targetIncome: number;
@@ -42,14 +113,19 @@ export function monthStats(data: YearData, month: number): MonthStats {
   const [ty, tm, td] = data.today.split("-").map(Number);
   const reportDays = data.year < ty || (data.year === ty && month < tm - 1) ? dim : data.year === ty && month === tm - 1 ? td : 0;
   const perDay = Array.from({ length: dim }, (_, i) => ({ day: i + 1, cars: 0, income: 0 }));
-  const perVehicle = data.vehicles.map((v) => ({ v, days: 0, income: 0 }));
+  const perVehicle = data.vehicles.map((v) => ({ v, days: 0, income: 0, insuranceDays: 0, insuranceIncome: 0 }));
   perVehicle.forEach((row) => {
     const list = data.days[row.v.id] || [];
+    const insured = new Set(data.insurance?.[row.v.id] || []);
     for (let i = 0; i < reportDays; i += 1) {
       const value = list[startIdx + i];
       if (value === null || value === undefined) continue;
       row.days += 1;
       row.income += value;
+      if (insured.has(startIdx + i)) {
+        row.insuranceDays += 1;
+        row.insuranceIncome += value;
+      }
       perDay[i].cars += 1;
       perDay[i].income += value;
     }
@@ -71,6 +147,8 @@ export function monthStats(data: YearData, month: number): MonthStats {
     perVehicle,
     income,
     hireDays,
+    insuranceDays: perVehicle.reduce((sum, row) => sum + row.insuranceDays, 0),
+    insuranceIncome: perVehicle.reduce((sum, row) => sum + row.insuranceIncome, 0),
     counts,
     util: {
       saloon: cap(counts.saloon) ? days.saloon / cap(counts.saloon) : NaN,
@@ -115,8 +193,9 @@ export function periodStats(byYear: Record<number, YearData>, from: string, to: 
   const today = years.map((year) => byYear[year].today).sort().at(-1) || base.today;
   const reportDays = dates.filter((iso) => iso <= today).length;
   const perDay = dates.map((iso) => ({ day: Number(iso.slice(8, 10)), cars: 0, income: 0 }));
-  const perVehicle = base.vehicles.map((v) => ({ v, days: 0, income: 0 }));
+  const perVehicle = base.vehicles.map((v) => ({ v, days: 0, income: 0, insuranceDays: 0, insuranceIncome: 0 }));
   perVehicle.forEach((row) => {
+    const insured = Object.fromEntries(years.map((year) => [year, new Set(byYear[year].insurance?.[row.v.id] || [])]));
     dates.forEach((iso, i) => {
       if (iso > today) return;
       const { year, index } = yearIndex(iso);
@@ -124,6 +203,10 @@ export function periodStats(byYear: Record<number, YearData>, from: string, to: 
       if (value === null || value === undefined) return;
       row.days += 1;
       row.income += value;
+      if (insured[year].has(index)) {
+        row.insuranceDays += 1;
+        row.insuranceIncome += value;
+      }
       perDay[i].cars += 1;
       perDay[i].income += value;
     });
@@ -145,6 +228,8 @@ export function periodStats(byYear: Record<number, YearData>, from: string, to: 
     perVehicle,
     income,
     hireDays,
+    insuranceDays: perVehicle.reduce((sum, row) => sum + row.insuranceDays, 0),
+    insuranceIncome: perVehicle.reduce((sum, row) => sum + row.insuranceIncome, 0),
     counts,
     util: {
       saloon: cap(counts.saloon) ? days.saloon / cap(counts.saloon) : NaN,

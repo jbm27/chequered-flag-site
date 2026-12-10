@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { Pool, type PoolClient } from "pg";
-import { FLEET, SALOON_MAKES, SALOON_MODEL, fleetModels, modelById, vehicleById } from "./fleet";
+import { BASE_FLEET, FLEET, SALOON_MAKES, SALOON_MODEL, applyFleetChanges, fleetModels, joinableModels, modelById, vehicleById, type FleetChange } from "./fleet";
 import {
   LICENCE_ON_FILE_MONTHS,
   MAX_DRIVERS,
@@ -41,6 +41,12 @@ import {
   type VehicleCategory,
   ksh,
   deskDeliveryQuote,
+  cleanInsurer,
+  emptyInsurer,
+  formatDayShort,
+  type InsurerDetails,
+  PROFORMA_START,
+  type ExtraVehicle,
 } from "./hire";
 
 const SESSION_DAYS = 14;
@@ -206,6 +212,99 @@ async function setup() {
     ALTER TABLE staff_users ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'staff';
     -- Who set the price by hand on the desk (Edit → Price). '' means the standard price (days × daily rate).
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS price_set_by text NOT NULL DEFAULT '';
+    -- Insurance company bookings and invoices (Homer, 8 Dec 2026). insurer: the company's details and who
+    -- authorised the hire (lib/hire.ts InsurerDetails); null for an ordinary customer. invoice_number: given the
+    -- first time the invoice is downloaded, counting up from the starting number in hire_settings.
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS insurer jsonb;
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_number integer;
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_date date;
+    CREATE UNIQUE INDEX IF NOT EXISTS bookings_invoice_number_idx ON bookings (invoice_number) WHERE invoice_number IS NOT NULL;
+    -- Pro-forma invoices (Homer, 10 Dec 2026): their own numbers from 1000, given when the vehicle is held, so the
+    -- customer can download one when booking. The final invoice number is given when the car is collected.
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS proforma_number integer;
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS proforma_date date;
+    CREATE UNIQUE INDEX IF NOT EXISTS bookings_proforma_number_idx ON bookings (proforma_number) WHERE proforma_number IS NOT NULL;
+    -- Replacement and extra cars on a booking (Homer, 10 Dec 2026), e.g. a saloon for three days while the hired
+    -- Prado is repaired. Each is a row in bookings with parent_id set to the main booking, so it holds that vehicle
+    -- for those days (availability, calendar, gate log, Performance) like any hire. Its hire_total is its charge; its
+    -- total_due is 0 because the main booking's total includes it, and it shows on the main booking's one invoice.
+    -- It keeps the main booking's status (the trigger below), and is left out of the desk's booking lists.
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS parent_id uuid;
+    CREATE INDEX IF NOT EXISTS bookings_parent_idx ON bookings (parent_id) WHERE parent_id IS NOT NULL;
+    CREATE OR REPLACE FUNCTION bookings_sync_extra_status() RETURNS trigger AS $fn$
+    BEGIN
+      UPDATE bookings SET status = NEW.status,
+             confirmed_at = CASE WHEN NEW.status = 'confirmed' THEN COALESCE(confirmed_at, now()) ELSE confirmed_at END
+       WHERE parent_id = NEW.id AND status <> 'cancelled' AND status <> NEW.status;
+      RETURN NEW;
+    END;
+    $fn$ LANGUAGE plpgsql;
+    DROP TRIGGER IF EXISTS bookings_sync_extra_status ON bookings;
+    CREATE TRIGGER bookings_sync_extra_status AFTER UPDATE OF status ON bookings
+      FOR EACH ROW WHEN (NEW.parent_id IS NULL AND NEW.status IS DISTINCT FROM OLD.status)
+      EXECUTE FUNCTION bookings_sync_extra_status();
+    -- A company's KRA PIN on an ordinary (non-insurance) booking, printed on its invoice (Homer, 10 Dec 2026).
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS customer_pin text NOT NULL DEFAULT '';
+    -- Regular customers and companies (Homer, 10 Dec 2026): uploaded from the company list spreadsheet and saved
+    -- from desk bookings, so their details fill in when they book again. insurer: shown in the insurance company list.
+    CREATE TABLE IF NOT EXISTS customer_directory (
+      id serial PRIMARY KEY,
+      name text NOT NULL,
+      name_key text NOT NULL UNIQUE,
+      insurer boolean NOT NULL DEFAULT false,
+      kra_pin text NOT NULL DEFAULT '',
+      address text NOT NULL DEFAULT '',
+      contact_name text NOT NULL DEFAULT '',
+      contact_phone text NOT NULL DEFAULT '',
+      contact_email text NOT NULL DEFAULT '',
+      phone text NOT NULL DEFAULT '',
+      email text NOT NULL DEFAULT '',
+      payment_days integer,
+      source text NOT NULL DEFAULT 'booking',
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      updated_by text NOT NULL DEFAULT ''
+    );
+    -- The accountant's corrections to the performance figures (Homer, 9 Dec 2026): one row per vehicle and day.
+    -- status 'in' / 'out' / 'ws' (null = as booked) and income net of VAT (null = as booked). The bookings are never
+    -- changed; the performance section and its report use these instead of the booked figures for that day.
+    CREATE TABLE IF NOT EXISTS report_corrections (
+      vehicle_id text NOT NULL,
+      day date NOT NULL,
+      status text,
+      income numeric(12, 2),
+      comment text NOT NULL DEFAULT '',
+      changed_by text NOT NULL DEFAULT '',
+      changed_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (vehicle_id, day)
+    );
+    -- Invoice versions (Homer, 8 Dec 2026): once a booking has an invoice number, an edit that changes what the
+    -- invoice shows (dates, vehicle, driver, prices or the insurance details) keeps the number, adds one to the
+    -- version and records what changed, by whom and when.
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_version integer NOT NULL DEFAULT 1;
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS invoice_revised_on date;
+    CREATE TABLE IF NOT EXISTS invoice_revisions (
+      booking_id uuid NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+      version integer NOT NULL,
+      changed_at timestamptz NOT NULL DEFAULT now(),
+      changed_by text NOT NULL DEFAULT '',
+      changes text NOT NULL DEFAULT '',
+      PRIMARY KEY (booking_id, version)
+    );
+    CREATE TABLE IF NOT EXISTS hire_settings (
+      key text PRIMARY KEY,
+      value text NOT NULL,
+      updated_by text NOT NULL DEFAULT '',
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    -- The insurance company's authorisation (a letter, email or LPO as a PDF or photo), one per booking.
+    CREATE TABLE IF NOT EXISTS insurer_authorisations (
+      booking_id uuid PRIMARY KEY REFERENCES bookings(id) ON DELETE CASCADE,
+      file bytea NOT NULL,
+      mime text NOT NULL,
+      file_name text NOT NULL DEFAULT '',
+      uploaded_by text NOT NULL DEFAULT '',
+      uploaded_at timestamptz NOT NULL DEFAULT now()
+    );
     CREATE INDEX IF NOT EXISTS bookings_vehicle_status_idx ON bookings (vehicle_id, status);
     CREATE INDEX IF NOT EXISTS bookings_created_idx ON bookings (created_at DESC);
     -- Licence photos, extra drivers and the signed hire agreement for a website booking (one row per booking).
@@ -286,7 +385,27 @@ async function setup() {
       PRIMARY KEY (booking_id, vehicle_id)
     );
     CREATE INDEX IF NOT EXISTS vehicle_job_logs_vehicle_idx ON vehicle_job_logs (vehicle_id);
+    -- Vehicles added or removed on the desk (Vehicle records, Homer 8 Dec 2026). added = true: a vehicle bought
+    -- since the fleet list in lib/fleet.ts. A vehicle is removed while removed_at is set; its past bookings are kept.
+    CREATE TABLE IF NOT EXISTS fleet_changes (
+      vehicle_id text PRIMARY KEY,
+      added boolean NOT NULL DEFAULT false,
+      make text NOT NULL DEFAULT '',
+      model text NOT NULL DEFAULT '',
+      plate text NOT NULL DEFAULT '',
+      category text NOT NULL DEFAULT 'saloon',
+      seats integer NOT NULL DEFAULT 5,
+      daily_rate integer NOT NULL DEFAULT 0,
+      addon integer NOT NULL DEFAULT 0,
+      added_by text NOT NULL DEFAULT '',
+      added_at timestamptz,
+      removed_by text NOT NULL DEFAULT '',
+      removed_at timestamptz
+    );
   `);
+
+  // The fleet in use: the list in lib/fleet.ts with the desk's additions and removals (before the vehicles sync).
+  await loadFleetChanges(db);
 
   for (const vehicle of FLEET) {
     await db.query(
@@ -341,7 +460,192 @@ export async function ensureReady() {
       throw error;
     });
   }
-  return globalForPg.hireReady;
+  await globalForPg.hireReady;
+  // Another server may have added or removed a vehicle: check the desk's fleet changes at most every 15 seconds.
+  if (Date.now() - fleetLoadedAt > 15_000) {
+    const db = pool();
+    if (db) await loadFleetChanges(db).catch(() => undefined);
+  }
+}
+
+let fleetLoadedAt = 0;
+
+async function loadFleetChanges(db: Pool | PoolClient) {
+  const result = await db.query(
+    `SELECT vehicle_id, added, make, model, plate, category, seats, daily_rate, addon, removed_at FROM fleet_changes`,
+  );
+  const changes: FleetChange[] = result.rows.map((row) => ({
+    vehicleId: String(row.vehicle_id),
+    added: Boolean(row.added),
+    make: String(row.make),
+    model: String(row.model),
+    plate: String(row.plate),
+    category: (["saloon", "suv", "4x4"].includes(row.category) ? row.category : "saloon") as FleetChange["category"],
+    seats: Number(row.seats),
+    rate: Number(row.daily_rate),
+    addon: Number(row.addon),
+    removedAt: row.removed_at ? new Date(row.removed_at).toISOString() : null,
+  }));
+  applyFleetChanges(changes);
+  fleetLoadedAt = Date.now();
+}
+
+// ---- Adding and removing vehicles on the desk (Vehicle records; Homer and James only, see lib/access.ts) ----
+
+export type RemovedVehicle = { id: string; make: string; plate: string; category: string; removedBy: string; removedAt: string };
+
+export async function listRemovedVehicles(): Promise<RemovedVehicle[]> {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const result = await db.query(
+    `SELECT vehicle_id, added, make, plate, category, removed_by, removed_at FROM fleet_changes
+     WHERE removed_at IS NOT NULL ORDER BY removed_at DESC`,
+  );
+  return result.rows.map((row) => {
+    const base = BASE_FLEET.find((v) => v.id === row.vehicle_id);
+    return {
+      id: String(row.vehicle_id),
+      make: row.added ? String(row.make) : base?.make || "",
+      plate: row.added ? String(row.plate) : base?.plate || "",
+      category: row.added ? String(row.category) : base?.category || "",
+      removedBy: String(row.removed_by),
+      removedAt: new Date(row.removed_at).toISOString(),
+    };
+  });
+}
+
+function cleanPlate(value: unknown) {
+  return String(value ?? "").toUpperCase().replace(/[^A-Z0-9 ]/g, "").replace(/\s+/g, " ").trim();
+}
+const plateKey = (plate: string) => plate.replace(/\s/g, "");
+
+// Add a vehicle that joins one of the models in the fleet list (its price, cover rate, seats and photo).
+export async function addFleetVehicle(
+  raw: { model?: unknown; make?: unknown; plate?: unknown; year?: unknown; km?: unknown },
+  by: string,
+) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const join = joinableModels().find((m) => m.model === String(raw.model ?? ""));
+  if (!join) throw staffError("Choose which model the vehicle is booked as.", 400);
+  const plate = cleanPlate(raw.plate);
+  if (plate.length < 5 || plate.length > 12) throw staffError("Enter the number plate, for example KDA 123B.", 400);
+  const make = join.category === "saloon" ? String(raw.make ?? "").replace(/\s+/g, " ").trim().slice(0, 60) : join.model;
+  if (make.length < 3) throw staffError("Enter the make and model, for example Toyota Axio.", 400);
+  const whole = (value: unknown) => {
+    const text = String(value ?? "").trim().replace(/[,\s]/g, "");
+    if (!text) return null;
+    return /^\d+$/.test(text) ? Number(text) : NaN;
+  };
+  const year = whole(raw.year);
+  const thisYear = Number(todayNairobi().slice(0, 4));
+  if (year !== null && (Number.isNaN(year) || year < 1950 || year > thisYear + 1)) {
+    throw staffError("Enter the year as four digits, for example 2015, or leave it blank.", 400);
+  }
+  const km = whole(raw.km);
+  if (km !== null && (Number.isNaN(km) || km > 3_000_000)) throw staffError("Enter the odometer in whole kilometres, or leave it blank.", 400);
+
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("LOCK TABLE fleet_changes IN EXCLUSIVE MODE");
+    const known = await client.query<{ id: string; plate: string; active: boolean }>(`SELECT id, plate, active FROM vehicles`);
+    const same = known.rows.find((row) => plateKey(row.plate) === plateKey(plate));
+    if (same) {
+      throw staffError(
+        same.active
+          ? plate + " is already in the fleet."
+          : plate + " was removed from the fleet. Find it under Removed vehicles and press Put back.",
+        409,
+      );
+    }
+    const numbers = known.rows.map((row) => Number(/^v(\d+)$/.exec(row.id)?.[1] || 0));
+    const id = "v" + (Math.max(0, ...numbers) + 1);
+    const model = join.category === "saloon" ? SALOON_MODEL : join.model;
+    await client.query(
+      `INSERT INTO fleet_changes (vehicle_id, added, make, model, plate, category, seats, daily_rate, addon, added_by, added_at)
+       VALUES ($1, true, $2, $3, $4, $5, $6, $7, $8, $9, now())`,
+      [id, make, model, plate, join.category, join.seats, join.rate, join.addon, by],
+    );
+    await client.query(
+      `INSERT INTO vehicles (id, model, plate, category, seats, daily_rate, addon, active) VALUES ($1, $2, $3, $4, $5, $6, $7, true)`,
+      [id, model, plate, join.category, join.seats, join.rate, join.addon],
+    );
+    await client.query(
+      `INSERT INTO vehicle_records (vehicle_id, year, odometer_km, updated_by) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (vehicle_id) DO UPDATE SET year = EXCLUDED.year, odometer_km = EXCLUDED.odometer_km, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+      [id, year, km, by],
+    );
+    await client.query("COMMIT");
+    await loadFleetChanges(db);
+    return { ok: true, id, plate, make };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+// Remove a vehicle from the fleet: it no longer takes bookings or shows on the desk. Its past bookings, records and
+// jobs are kept, and it can be put back. Refused while it is out or booked from today onwards.
+export async function removeFleetVehicle(id: string, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const vehicle = FLEET.find((v) => v.id === id);
+  if (!vehicle) throw staffError("That vehicle was not found.", 404);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT id FROM vehicles WHERE id = $1 FOR UPDATE", [id]);
+    const booked = await client.query<{ reference: string; pickup_on: string }>(
+      `SELECT reference, pickup_on::text FROM bookings
+       WHERE vehicle_id = $1 AND status IN ('pending', 'confirmed') AND return_on >= $2::date
+       ORDER BY pickup_on LIMIT 5`,
+      [id, todayNairobi()],
+    );
+    if (booked.rows.length) {
+      throw staffError(
+        vehicle.plate + " still has bookings (" + booked.rows.map((r) => r.reference).join(", ") +
+          "). Move them to another vehicle or cancel them first.",
+        409,
+      );
+    }
+    const isBase = BASE_FLEET.some((v) => v.id === id);
+    if (isBase) {
+      await client.query(
+        `INSERT INTO fleet_changes (vehicle_id, added, removed_by, removed_at) VALUES ($1, false, $2, now())
+         ON CONFLICT (vehicle_id) DO UPDATE SET removed_by = EXCLUDED.removed_by, removed_at = now()`,
+        [id, by],
+      );
+    } else {
+      await client.query(`UPDATE fleet_changes SET removed_by = $2, removed_at = now() WHERE vehicle_id = $1`, [id, by]);
+    }
+    await client.query(`UPDATE vehicles SET active = false WHERE id = $1`, [id]);
+    await client.query("COMMIT");
+    await loadFleetChanges(db);
+    return { ok: true, plate: vehicle.plate };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+// Put back a vehicle that was removed.
+export async function restoreFleetVehicle(id: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const updated = await db.query(`UPDATE fleet_changes SET removed_at = NULL, removed_by = '' WHERE vehicle_id = $1 AND removed_at IS NOT NULL`, [id]);
+  if (!updated.rowCount) throw staffError("That vehicle was not found.", 404);
+  await db.query(`UPDATE vehicles SET active = true WHERE id = $1`, [id]);
+  await loadFleetChanges(db);
+  return { ok: true };
 }
 
 function hashPassword(password: string) {
@@ -674,6 +978,10 @@ export async function createBooking(
     // Desk only (Add booking): a custom price per day instead of the usual rate, e.g. an insurance company's backup
     // car. The hire charge is days × this rate, and the booking shows who set the price (as an Edit price change does).
     customRate?: { rate: unknown; by: string };
+    // Desk only: an ordinary booking's company KRA PIN, for the invoice.
+    customerPin?: unknown;
+    // Desk only: booked by an insurance company (details checked with cleanInsurer).
+    insurer?: unknown;
   },
 ): Promise<PublicBookingResult> {
   await ensureReady();
@@ -688,6 +996,12 @@ export async function createBooking(
     throw error;
   }
   const booking = assessed.booking;
+  let insurer: InsurerDetails | null = null;
+  if (opts?.insurer) {
+    const cleaned = cleanInsurer(opts.insurer);
+    if ("error" in cleaned) throw staffError(cleaned.error, 400);
+    insurer = cleaned.insurer;
+  }
   let priceSetBy = "";
   let dailyRate = booking.model.rate;
   if (opts?.customRate) {
@@ -855,6 +1169,18 @@ export async function createBooking(
       }
     }
     if (!inserted) throw new Error("Could not save the booking. Please try again.");
+    if (insurer) await client.query(`UPDATE bookings SET insurer = $2::jsonb WHERE id = $1`, [bookingId, JSON.stringify(insurer)]);
+    const customerPin = insurer ? "" : cleanPin(opts?.customerPin);
+    if (customerPin) await client.query(`UPDATE bookings SET customer_pin = $2 WHERE id = $1`, [bookingId, customerPin]);
+    // Desk bookings save the customer (or insurance company) for next time.
+    if (opts?.emailOptional) {
+      await rememberCustomer(client, insurer
+        ? { insurer }
+        : { name: booking.customer.name, phone: booking.customer.phone, email: booking.customer.email, kraPin: customerPin }, opts?.deskPlaces?.by || "desk");
+    }
+    // Website and back-end bookings get a pro-forma number as soon as the vehicle is held or paid. The final
+    // invoice number is given when the car is collected (the gate log or Past jobs records it going out).
+    const proforma = await assignProformaNumber(client, bookingId);
     if (opts?.documents) {
       await client.query(
         `INSERT INTO booking_documents (booking_id, drivers, signature, agreement_version, schedule)
@@ -927,6 +1253,9 @@ export async function createBooking(
     return {
       reviewToken,
       reference,
+      customerName: booking.customer.name,
+      proformaNumber: proforma,
+      proformaDate: proforma ? todayNairobi() : "",
       status: booking.manual ? "quote" : opts?.confirmed ? "confirmed" : "pending",
       manual: booking.manual,
       model: booking.model.name,
@@ -1020,6 +1349,23 @@ function mapStaff(row: Record<string, unknown>): StaffBooking {
     overlapApproved: Boolean(row.overlap_approved),
     overlapNote: String(row.overlap_note || ""),
     overlapBy: String(row.overlap_by || ""),
+    insurer: row.insurer && typeof row.insurer === "object" ? { ...emptyInsurer(), ...(row.insurer as object) } : null,
+    hasAuthorisation: Boolean(row.has_authorisation),
+    customerPin: String(row.customer_pin || ""),
+    invoiceNumber: row.invoice_number === null || row.invoice_number === undefined ? null : Number(row.invoice_number),
+    invoiceDate: row.invoice_date ? String(row.invoice_date).slice(0, 10) : "",
+    proformaNumber: row.proforma_number === null || row.proforma_number === undefined ? null : Number(row.proforma_number),
+    proformaDate: row.proforma_date ? String(row.proforma_date).slice(0, 10) : "",
+    invoiceVersion: Number(row.invoice_version || 1),
+    invoiceRevisedOn: row.invoice_revised_on ? String(row.invoice_revised_on).slice(0, 10) : "",
+    invoiceRevisions: Array.isArray(row.invoice_revisions)
+      ? (row.invoice_revisions as { version: number; at: string; by: string; changes: string }[]).map((r) => ({
+          version: Number(r.version),
+          at: String(r.at || ""),
+          by: String(r.by || ""),
+          changes: String(r.changes || ""),
+        }))
+      : [],
     discountNote: String(row.discount_note || ""),
     discountBy: String(row.discount_by || ""),
     discountAt: row.discount_at ? new Date(String(row.discount_at)).toISOString() : "",
@@ -1044,18 +1390,21 @@ export async function listBookings() {
             days, daily_rate, hire_total, insurance_total, delivery_fee, total_due,
             ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
             source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
-            overlap_approved, overlap_note, overlap_by,
+            overlap_approved, overlap_note, overlap_by, insurer, customer_pin, invoice_number, invoice_date::text, proforma_number, proforma_date::text,
+            invoice_version, invoice_revised_on::text, ${INVOICE_REVISIONS_SQL},
+            EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation,
             EXISTS (SELECT 1 FROM booking_documents d WHERE d.booking_id = bookings.id) AS has_documents,
             COALESCE((SELECT d.drivers->0->>'fromFile' = 'true' FROM booking_documents d WHERE d.booking_id = bookings.id), false)
               AS licence_on_file
      FROM bookings
      -- Every booking still current or upcoming (so one made months ahead never drops off the desk),
      -- plus the 300 most recently made for history.
-     WHERE return_on >= (now() AT TIME ZONE 'Africa/Nairobi')::date - 60
-        OR id IN (SELECT id FROM bookings ORDER BY created_at DESC LIMIT 300)
+     WHERE parent_id IS NULL
+       AND (return_on >= (now() AT TIME ZONE 'Africa/Nairobi')::date - 60
+            OR id IN (SELECT id FROM bookings WHERE parent_id IS NULL ORDER BY created_at DESC LIMIT 300))
      ORDER BY created_at DESC`,
   );
-  return result.rows.map((row) => mapStaff(row));
+  return attachExtras(result.rows.map((row) => mapStaff(row)));
 }
 
 function staffError(message: string, status: number) {
@@ -1141,6 +1490,7 @@ async function decideQuote(db: Pool, id: string, staffNote: string, nextStatus: 
       [id, nextStatus, vehicleId, fee, total, staffNote],
     );
     if (saved.rowCount !== 1) throw staffError("That booking has already been updated.", 409);
+    await assignProformaNumber(client, id);
     await client.query("COMMIT");
     return { ok: true };
   } catch (error) {
@@ -1152,6 +1502,9 @@ async function decideQuote(db: Pool, id: string, staffNote: string, nextStatus: 
 }
 
 export type BookingEdit = {
+  // Insurance company booking: the details, or null to make it an ordinary booking. Missing: unchanged.
+  insurer?: unknown;
+  customerPin?: unknown; // an ordinary booking's company KRA PIN; missing: unchanged
   modelId: string;
   pickup: string;
   returnOn: string;
@@ -1264,6 +1617,13 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
   const email = text(raw.email, 160);
   const oohNote = text(raw.oohNote, 500);
   const mpesaCode = normaliseMpesa(text(raw.mpesaCode, 40));
+  // Insurance company booking (null = an ordinary booking; missing = unchanged).
+  let insurerEdit: InsurerDetails | null = null;
+  if (raw.insurer !== undefined && raw.insurer !== null) {
+    const cleaned = cleanInsurer(raw.insurer);
+    if ("error" in cleaned) throw staffError(cleaned.error, 400);
+    insurerEdit = cleaned.insurer;
+  }
   const note = text(raw.staffNote, 400);
 
   if (dayNumber(pickup) === null || dayNumber(returnOn) === null) throw staffError("Choose valid dates.", 400);
@@ -1459,7 +1819,8 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
         400,
       );
     }
-    const total = hireTotal + insuranceTotal + (fee || 0) - discount;
+    // Replacement and extra cars on the booking are charged on top (their charges are kept on their own rows).
+    const total = hireTotal + insuranceTotal + (fee || 0) - discount + (await extrasCharge(client, id));
     let amountPaid: number | null = null; // null keeps what is stored
     if (raw.amountPaid !== undefined && String(raw.amountPaid).trim() !== "") {
       amountPaid = wholeShillings(raw.amountPaid);
@@ -1475,6 +1836,7 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
     const prefix = added ? added[0].trim() + " " : "";
     const body = note.replace(/^Added on the desk by [a-z0-9._-]+?\.(\s|$)\s*/i, "");
     const staffNote = (prefix + (body ? body + " · " + stamp : stamp)).slice(0, 500);
+    const invoiceBefore = await invoiceSnapshot(client, id);
 
     await client.query(
       `UPDATE bookings
@@ -1515,6 +1877,14 @@ export async function editBooking(id: string, raw: Partial<BookingEdit>, editedB
         priceSetBy,
       ],
     );
+    if (raw.insurer !== undefined) {
+      await client.query(`UPDATE bookings SET insurer = $2::jsonb WHERE id = $1`, [id, insurerEdit ? JSON.stringify(insurerEdit) : null]);
+      if (insurerEdit) await rememberCustomer(client, { insurer: insurerEdit }, editedBy);
+    }
+    if (raw.customerPin !== undefined) {
+      await client.query(`UPDATE bookings SET customer_pin = $2 WHERE id = $1`, [id, insurerEdit ? "" : cleanPin(raw.customerPin)]);
+    }
+    await recordInvoiceRevision(client, id, invoiceBefore, editedBy);
     await client.query("COMMIT");
     return { ok: true, total };
   } catch (error) {
@@ -1621,7 +1991,7 @@ export async function setDiscount(id: string, raw: { amount?: unknown; note?: un
     const row = current.rows[0];
     if (!row) throw staffError("That booking was not found.", 404);
     if (row.status === "cancelled") throw staffError("Closed bookings can't be discounted.", 409);
-    const normal = Number(row.hire_total) + Number(row.insurance_total) + Number(row.delivery_fee || 0);
+    const normal = Number(row.hire_total) + Number(row.insurance_total) + Number(row.delivery_fee || 0) + (await extrasCharge(client, id));
     if (amount > normal) throw staffError("The discount can't be more than the normal price of " + ksh(normal) + ".", 400);
     // Bookings confirmed before part payments existed have 0 stored; confirmed means paid in full.
     const paid = row.status === "confirmed" && !Number(row.amount_paid) ? Number(row.total_due) : Number(row.amount_paid);
@@ -1681,7 +2051,7 @@ export async function bookingNotices(username: string) {
   const result = await db.query(
     `SELECT id, reference, customer_name, model_name, pickup_on::text, return_on::text, status, source, total_due, created_at, staff_note
      FROM bookings
-     WHERE COALESCE(staff_note, '') NOT LIKE $1
+     WHERE COALESCE(staff_note, '') NOT LIKE $1 AND parent_id IS NULL
      ORDER BY created_at DESC
      LIMIT 30`,
     ["Added on the desk by " + username.replace(/[\\%_]/g, "\\$&") + "%"],
@@ -1790,6 +2160,8 @@ export async function allocateVehicle(
         );
       }
       const today = todayNairobi();
+      const mineBefore = await invoiceSnapshot(client, row.id);
+      const otherBefore = await invoiceSnapshot(client, other.id);
       await client.query(
         `UPDATE bookings SET vehicle_id = $2, model_name = $3, ${note("$4")} WHERE id::text = $1`,
         [id, chosen.id, chosen.model, "Swapped plates with " + other.reference + ": now " + chosen.plate + ", by " + by + " on " + today + "."],
@@ -1798,6 +2170,8 @@ export async function allocateVehicle(
         `UPDATE bookings SET vehicle_id = $2, model_name = $3, ${note("$4")} WHERE id::text = $1`,
         [other.id, mine.id, mine.model, "Swapped plates with " + row.reference + ": now " + mine.plate + ", by " + by + " on " + today + "."],
       );
+      await recordInvoiceRevision(client, row.id, mineBefore, by);
+      await recordInvoiceRevision(client, other.id, otherBefore, by);
       await client.query("COMMIT");
       return { ok: true, reference: row.reference, plate: chosen.plate, overlap: "", swapped: { reference: other.reference, plate: mine.plate } };
     }
@@ -1812,6 +2186,7 @@ export async function allocateVehicle(
     const stamp =
       chosen.plate + (chosen.model !== row.model_name ? " (" + chosen.model + ")" : "") + " allocated by " + by + " on " + todayNairobi() +
       (chosen.clash ? ", overlapping " + chosen.clash + " (approved)" : "") + ".";
+    const invoiceBefore = await invoiceSnapshot(client, row.id);
     await client.query(
       `UPDATE bookings
        SET vehicle_id = $2, model_name = $7,
@@ -1820,6 +2195,7 @@ export async function allocateVehicle(
        WHERE id::text = $1`,
       [id, chosen.id, stamp, Boolean(chosen.clash), chosen.clash ? overlapNote : "", chosen.clash ? by : "", chosen.model],
     );
+    await recordInvoiceRevision(client, row.id, invoiceBefore, by);
     await client.query("COMMIT");
     return { ok: true, reference: row.reference, plate: chosen.plate, overlap: chosen.clash, swapped: null };
   } catch (error) {
@@ -2275,7 +2651,66 @@ export type PerformanceYear = {
   days: Record<string, (number | null)[]>;
   // Hire days after today that are held or paid (paid or not yet), with their income net of VAT
   bookedAhead: { income: number; days: number; last: string | null };
+  // The accountant's corrections in this year, already applied to days (except "ws", which the report adds).
+  corrections: ReportCorrection[];
+  // insurance[vehicleId] = the day indexes (as in days) the vehicle was out on an insurance company booking
+  insurance: Record<string, number[]>;
+  // For "Invoiced" and "Earned, not invoiced yet" (Homer, 10 Dec 2026): every held or paid hire that touches this
+  // year, with its income per day (net of VAT, as in days) and its final invoice date (a replacement car has its
+  // main booking's). invoicingStart is the first final invoice date; hires back before then are left out.
+  ledger: LedgerRow[];
+  invoicingStart: string | null;
 };
+export type LedgerRow = { id: string; from: string; to: string; perDay: number; amount: number; invoiceDate: string | null; insurance: boolean };
+
+export type ReportCorrection = {
+  vehicleId: string;
+  day: string; // YYYY-MM-DD
+  status: "in" | "out" | "ws" | null;
+  income: number | null;
+  comment: string;
+  by: string;
+  at: string;
+  booked: { out: boolean; income: number | null }; // what the bookings said for that day
+};
+
+const CORRECTION_STATUSES = ["in", "out", "ws"] as const;
+
+// Save (or clear) one correction. Clearing: status and income both empty and no comment.
+export async function saveReportCorrection(raw: Record<string, unknown>, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const vehicleId = String(raw.vehicleId ?? "").trim().slice(0, 40);
+  if (!vehicleById(vehicleId)) throw staffError("That vehicle was not found.", 400);
+  const day = String(raw.day ?? "").trim();
+  if (dayNumber(day) === null) throw staffError("Choose a valid day.", 400);
+  if (day > todayNairobi()) throw staffError("Only days up to today can be corrected.", 400);
+  const statusRaw = String(raw.status ?? "").trim().toLowerCase();
+  const status = statusRaw ? ((CORRECTION_STATUSES as readonly string[]).includes(statusRaw) ? statusRaw : null) : null;
+  if (statusRaw && !status) throw staffError("Choose in, out or ws.", 400);
+  let income: number | null = null;
+  const incomeRaw = String(raw.income ?? "").replace(/[,\s]|KSh/gi, "");
+  if (incomeRaw !== "") {
+    income = Number(incomeRaw);
+    if (!Number.isFinite(income) || income < 0 || income > 10_000_000) throw staffError("Enter the income as a number of shillings.", 400);
+    income = Math.round(income * 100) / 100;
+  }
+  if (income !== null && (status === "in" || status === "ws")) throw staffError("Income can only be entered for a day the car was out.", 400);
+  const comment = String(raw.comment ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
+  if (!status && income === null && !comment) {
+    await db.query(`DELETE FROM report_corrections WHERE vehicle_id = $1 AND day = $2::date`, [vehicleId, day]);
+    return { ok: true, cleared: true };
+  }
+  await db.query(
+    `INSERT INTO report_corrections (vehicle_id, day, status, income, comment, changed_by, changed_at)
+     VALUES ($1, $2::date, $3, $4, $5, $6, now())
+     ON CONFLICT (vehicle_id, day) DO UPDATE SET status = EXCLUDED.status, income = EXCLUDED.income, comment = EXCLUDED.comment,
+       changed_by = EXCLUDED.changed_by, changed_at = now()`,
+    [vehicleId, day, status, income, comment, by.slice(0, 60)],
+  );
+  return { ok: true, cleared: false };
+}
 
 export async function performanceYear(year: number): Promise<PerformanceYear> {
   await ensureReady();
@@ -2284,17 +2719,27 @@ export async function performanceYear(year: number): Promise<PerformanceYear> {
   const first = year + "-01-01";
   const last = year + "-12-31";
   const today = todayNairobi();
-  const result = await db.query<{ vehicle_id: string; pickup_on: string; return_on: string; days: number; hire_total: number; insurance_total: number; discount: number }>(
-    `SELECT vehicle_id, pickup_on::text, return_on::text, days, hire_total, insurance_total, discount
-     FROM bookings
-     WHERE status IN ('pending', 'confirmed') AND vehicle_id IS NOT NULL
-       AND pickup_on <= $2::date AND return_on >= $1::date`,
+  const result = await db.query<{ vehicle_id: string; pickup_on: string; return_on: string; days: number; hire_total: number; insurance_total: number; discount: number; insurance_job: boolean }>(
+    `SELECT b.vehicle_id, b.pickup_on::text, b.return_on::text, b.days, b.hire_total, b.insurance_total, b.discount,
+            (COALESCE(b.insurer, p.insurer) IS NOT NULL AND COALESCE(b.insurer, p.insurer) <> 'null'::jsonb) AS insurance_job
+     FROM bookings b LEFT JOIN bookings p ON p.id = b.parent_id
+     WHERE b.status IN ('pending', 'confirmed') AND b.vehicle_id IS NOT NULL
+       AND b.pickup_on <= $2::date AND b.return_on >= $1::date`,
     [first, last],
   );
   const records = await listVehicleRecords();
   const length = (Date.UTC(year + 1, 0, 1) - Date.UTC(year, 0, 1)) / 864e5;
   const days: PerformanceYear["days"] = {};
-  for (const vehicle of FLEET) days[vehicle.id] = Array.from({ length }, () => null);
+  // The fleet now, plus any vehicle removed since that was hired in this year (so its income is kept).
+  const yearFleet = [...FLEET];
+  for (const row of result.rows) {
+    if (yearFleet.some((v) => v.id === row.vehicle_id)) continue;
+    const gone = vehicleById(row.vehicle_id);
+    if (gone) yearFleet.push(gone);
+  }
+  for (const vehicle of yearFleet) days[vehicle.id] = Array.from({ length }, () => null);
+  // Days each vehicle was out on an insurance company booking (Homer, 10 Dec 2026), highlighted in Performance.
+  const insuranceDays: Record<string, Set<number>> = {};
   const start = Date.UTC(year, 0, 1);
   for (const row of result.rows) {
     const list = days[row.vehicle_id];
@@ -2307,7 +2752,36 @@ export async function performanceYear(year: number): Promise<PerformanceYear> {
       if (d > today || d < first || d > last) continue;
       const index = Math.round((Date.parse(d + "T00:00:00Z") - start) / 864e5);
       list[index] = Math.round(((list[index] || 0) + perDay) * 100) / 100;
+      if (row.insurance_job) (insuranceDays[row.vehicle_id] ||= new Set()).add(index);
     }
+  }
+  // The accountant's corrections (report_corrections), applied on top of the booked figures, up to today.
+  const fixes = await db.query<{ vehicle_id: string; day: string; status: string | null; income: string | null; comment: string; changed_by: string; changed_at: Date }>(
+    `SELECT vehicle_id, day::text, status, income, comment, changed_by, changed_at FROM report_corrections
+     WHERE day BETWEEN $1::date AND $2::date ORDER BY day, vehicle_id`,
+    [first, last],
+  );
+  const corrections: ReportCorrection[] = [];
+  for (const row of fixes.rows) {
+    const list = days[row.vehicle_id];
+    if (!list || row.day > today) continue;
+    const index = Math.round((Date.parse(row.day + "T00:00:00Z") - start) / 864e5);
+    const booked = list[index];
+    const income = row.income === null ? null : Number(row.income);
+    const status = (CORRECTION_STATUSES as readonly string[]).includes(String(row.status)) ? (row.status as "in" | "out" | "ws") : null;
+    if (status === "in" || status === "ws") list[index] = null;
+    else if (status === "out") list[index] = income ?? booked ?? 0;
+    else if (income !== null) list[index] = income;
+    corrections.push({
+      vehicleId: row.vehicle_id,
+      day: row.day,
+      status,
+      income,
+      comment: row.comment,
+      by: row.changed_by,
+      at: new Date(row.changed_at).toISOString(),
+      booked: { out: booked !== null && booked !== undefined, income: booked ?? null },
+    });
   }
   // Booked ahead: every held or paid hire day after today, whatever the year, counted the same way as the income.
   const future = await db.query<{ vehicle_id: string; pickup_on: string; return_on: string; days: number; hire_total: number; insurance_total: number; discount: number }>(
@@ -2329,11 +2803,42 @@ export async function performanceYear(year: number): Promise<PerformanceYear> {
     }
   }
   bookedAhead.income = Math.round(bookedAhead.income);
+  const startRow = await db.query<{ d: string | null }>(`SELECT MIN(invoice_date)::text AS d FROM bookings WHERE invoice_date IS NOT NULL`);
+  const invoicingStart = startRow.rows[0]?.d || null;
+  const ledgerRows = invoicingStart
+    ? await db.query<{ id: string; pickup_on: string; return_on: string; days: number; hire_total: number; insurance_total: number; discount: number; invoice_date: string | null; insurance_job: boolean }>(
+        `SELECT * FROM (
+           SELECT b.id::text, b.pickup_on::text, b.return_on::text, b.days, b.hire_total, b.insurance_total, b.discount,
+                  (CASE WHEN b.parent_id IS NULL THEN b.invoice_date ELSE p.invoice_date END)::text AS invoice_date,
+                  (COALESCE(b.insurer, p.insurer) IS NOT NULL AND COALESCE(b.insurer, p.insurer) <> 'null'::jsonb) AS insurance_job
+             FROM bookings b LEFT JOIN bookings p ON p.id = b.parent_id
+            WHERE b.status IN ('pending', 'confirmed') AND b.vehicle_id IS NOT NULL
+         ) r
+         -- Hires back before final invoices were numbered, with no number, are left out (invoiced before the system).
+         WHERE (r.invoice_date IS NOT NULL OR r.return_on::date >= $3::date) AND (
+               r.invoice_date::date BETWEEN $1::date AND $2::date
+            OR (r.pickup_on::date <= $2::date AND (r.invoice_date IS NULL OR r.invoice_date::date >= $1::date)))`,
+        [first, last, invoicingStart],
+      )
+    : { rows: [] };
+  const ledger: LedgerRow[] = ledgerRows.rows.map((row) => {
+    const amount = Math.max(0, Number(row.hire_total) + Number(row.insurance_total) - Number(row.discount || 0)) / 1.16;
+    return {
+      id: row.id,
+      from: row.pickup_on,
+      to: exclusiveEnd(row.pickup_on, row.return_on),
+      perDay: amount / Math.max(1, Number(row.days)),
+      amount: Math.round(amount * 100) / 100,
+      invoiceDate: row.invoice_date,
+      insurance: row.insurance_job,
+    };
+  });
   return {
     year,
     today,
     bookedAhead,
-    vehicles: FLEET.map((vehicle) => ({
+    corrections,
+    vehicles: yearFleet.map((vehicle) => ({
       id: vehicle.id,
       plate: vehicle.plate,
       model: vehicle.make,
@@ -2341,6 +2846,12 @@ export async function performanceYear(year: number): Promise<PerformanceYear> {
       km: records[vehicle.id]?.km ?? null,
     })),
     days,
+    ledger,
+    invoicingStart,
+    // Only days still counted as out after the accountant's corrections.
+    insurance: Object.fromEntries(
+      Object.entries(insuranceDays).map(([id, set]) => [id, Array.from(set).filter((i) => days[id]?.[i] !== null && days[id]?.[i] !== undefined).sort((a, b) => a - b)]),
+    ),
   };
 }
 
@@ -2526,6 +3037,9 @@ export async function saveVehicleJob(
     );
     odometer = (updated.rowCount || 0) > 0;
   }
+  // The final invoice number: when the car is collected, or for an insurance company booking when the cars come
+  // back (Homer, 10 Dec 2026: insurers are invoiced on return).
+  if (kmOut !== null || kmIn !== null) await issueFinalWhenDue(bookingId, kmIn !== null);
   return { ok: true, reference: row.reference, odometer: odometer ? newest : null };
 }
 
@@ -2938,4 +3452,896 @@ export function publicError(error: unknown) {
     return "The booking desk could not be reached. Please call or WhatsApp us.";
   }
   return error instanceof Error ? error.message : "Something went wrong.";
+}
+
+// ---- Invoices (Customer log, Homer 8 Dec 2026) ----
+// Invoice numbers count up from a starting number set on the desk by Homer or James (to follow the company's own
+// invoice numbers). A booking gets its number the first time its invoice is downloaded, and keeps it.
+
+export async function invoiceSettings() {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const found = await db.query(`SELECT value, updated_by, updated_at FROM hire_settings WHERE key = 'next_invoice_number'`);
+  const last = await db.query<{ n: number | null }>(`SELECT MAX(invoice_number) AS n FROM bookings`);
+  const row = found.rows[0];
+  return {
+    next: row ? Number(row.value) : null,
+    setBy: row ? String(row.updated_by) : "",
+    setAt: row ? new Date(row.updated_at).toISOString() : "",
+    lastIssued: last.rows[0]?.n === null || last.rows[0]?.n === undefined ? null : Number(last.rows[0].n),
+  };
+}
+
+export async function setNextInvoiceNumber(value: unknown, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const text = String(value ?? "").replace(/[,\s#]/g, "").replace(/^INV-?/i, "");
+  if (!/^\d{1,9}$/.test(text) || Number(text) < 1) throw staffError("Enter the next invoice number as a whole number, for example 23151.", 400);
+  const next = Number(text);
+  const last = await db.query<{ n: number | null }>(`SELECT MAX(invoice_number) AS n FROM bookings`);
+  const max = last.rows[0]?.n === null || last.rows[0]?.n === undefined ? 0 : Number(last.rows[0].n);
+  if (next <= max) throw staffError("Invoice #" + max + " has already been given out. The next number must be higher.", 400);
+  await db.query(
+    `INSERT INTO hire_settings (key, value, updated_by, updated_at) VALUES ('next_invoice_number', $1, $2, now())
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+    [String(next), by],
+  );
+  return invoiceSettings();
+}
+
+// Gives a booking its invoice number (if it has none yet) and returns the booking for the invoice PDF.
+// Gives a held or paid booking the next invoice number (inside the caller's transaction). Does nothing until the
+// starting number is set (Customer log → Invoice numbers), or if the booking already has a number. A number already
+// used (e.g. typed in by hand) is skipped. Returns the booking's number, or null.
+async function assignInvoiceNumber(client: PoolClient, bookingId: string): Promise<number | null> {
+  const counter = await client.query(`SELECT value FROM hire_settings WHERE key = 'next_invoice_number' FOR UPDATE`);
+  const found = await client.query(`SELECT status, invoice_number FROM bookings WHERE id = $1`, [bookingId]);
+  const row = found.rows[0];
+  if (!row) return null;
+  if (row.invoice_number !== null) return Number(row.invoice_number);
+  if (!counter.rows[0] || (row.status !== "pending" && row.status !== "confirmed")) return null;
+  let number = Number(counter.rows[0].value);
+  for (let i = 0; i < 1000; i += 1) {
+    const taken = await client.query(`SELECT 1 FROM bookings WHERE invoice_number = $1`, [number]);
+    if (!taken.rows.length) break;
+    number += 1;
+  }
+  await client.query(`UPDATE bookings SET invoice_number = $2, invoice_date = $3::date WHERE id = $1`, [bookingId, number, todayNairobi()]);
+  await client.query(`UPDATE hire_settings SET value = $1 WHERE key = 'next_invoice_number'`, [String(number + 1)]);
+  return number;
+}
+
+// Gives a held or paid booking the next pro-forma number (inside the caller's transaction): 1000 for the first,
+// then one more than the highest given. Returns the booking's number, or null (a quote or closed booking).
+async function assignProformaNumber(client: PoolClient, bookingId: string): Promise<number | null> {
+  await client.query(`SELECT pg_advisory_xact_lock(726001)`);
+  const found = await client.query(`SELECT status, proforma_number FROM bookings WHERE id = $1`, [bookingId]);
+  const row = found.rows[0];
+  if (!row) return null;
+  if (row.proforma_number !== null) return Number(row.proforma_number);
+  if (row.status !== "pending" && row.status !== "confirmed") return null;
+  const max = await client.query<{ n: number | null }>(`SELECT MAX(proforma_number) AS n FROM bookings`);
+  const number = Math.max(PROFORMA_START, max.rows[0]?.n === null || max.rows[0]?.n === undefined ? 0 : Number(max.rows[0].n) + 1);
+  await client.query(`UPDATE bookings SET proforma_number = $2, proforma_date = $3::date WHERE id = $1`, [bookingId, number, todayNairobi()]);
+  return number;
+}
+
+// A car on the booking was logged at the gate or in Past jobs. The booking gets its final invoice number (if the
+// starting number is set and it has none yet):
+// - a normal booking: when its car is collected (mileage out);
+// - an insurance company booking: when its cars are back (mileage in, and no car on the booking still out).
+async function issueFinalWhenDue(bookingId: string, returned: boolean) {
+  const db = pool();
+  if (!db) return;
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    // A replacement car belongs to its main booking, which has the invoice.
+    const main = await client.query<{ id: string }>(`SELECT COALESCE(parent_id, id)::text AS id FROM bookings WHERE id = $1`, [bookingId]);
+    const id = main.rows[0]?.id || bookingId;
+    const locked = await client.query<{ insurance: boolean }>(
+      `SELECT (insurer IS NOT NULL AND insurer <> 'null'::jsonb) AS insurance FROM bookings WHERE id = $1 FOR UPDATE`,
+      [id],
+    );
+    if (locked.rows[0]?.insurance) {
+      const stillOut = await client.query(
+        `SELECT 1 FROM vehicle_job_logs l JOIN bookings b ON b.id = l.booking_id
+          WHERE (b.id = $1 OR b.parent_id = $1) AND b.status <> 'cancelled' AND l.km_out IS NOT NULL AND l.km_in IS NULL
+          LIMIT 1`,
+        [id],
+      );
+      if (!returned || stillOut.rows.length) {
+        await client.query("COMMIT");
+        return;
+      }
+    }
+    await assignInvoiceNumber(client, id);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    console.error("Final invoice number failed", error);
+  } finally {
+    client.release();
+  }
+}
+
+// kind "proforma" (the default before collection): makes sure the booking has its pro-forma number. kind "final":
+// the desk issues the final invoice (the car has been collected), giving it the next invoice number.
+export async function issueInvoice(bookingId: string, kind: "proforma" | "final" = "final") {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That booking was not found.", 404);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const found = await client.query(`SELECT status, invoice_number FROM bookings WHERE id = $1 FOR UPDATE`, [bookingId]);
+    const row = found.rows[0];
+    if (!row) throw staffError("That booking was not found.", 404);
+    // Only a held or paid booking gets a number. Without one (no starting number set yet, or a quote or closed
+    // booking) the invoice downloads as a DRAFT so it can be looked at.
+    if (kind === "proforma") await assignProformaNumber(client, bookingId);
+    else if (row.invoice_number === null) await assignInvoiceNumber(client, bookingId);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+  const booking = (await listBookingById(bookingId))!;
+  const vehicle = booking.vehicleId ? vehicleById(booking.vehicleId) : null;
+  return { booking, vehicleMake: vehicle?.make || booking.model };
+}
+
+// Homer or James change (or give) a booking's invoice number by hand, e.g. to match an invoice already sent.
+// The counter for new invoices is not changed; it already skips numbers that are taken.
+export async function setInvoiceNumber(bookingId: string, raw: unknown, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That booking was not found.", 404);
+  const text = String(raw ?? "").trim().replace(/^#/, "");
+  if (!/^\d{1,9}$/.test(text) || Number(text) < 1) throw staffError("Enter the invoice number as a whole number, e.g. 23150.", 400);
+  const number = Number(text);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const before = await invoiceSnapshot(client, bookingId);
+    if (!before) throw staffError("That booking was not found.", 404);
+    if (before.invoice_number !== number) {
+      const taken = await client.query<{ reference: string }>(
+        `SELECT reference FROM bookings WHERE invoice_number = $1 AND id <> $2`,
+        [number, bookingId],
+      );
+      if (taken.rows[0]) throw staffError("Invoice #" + number + " is already used by " + taken.rows[0].reference + ".", 400);
+      await client.query(`UPDATE bookings SET invoice_number = $2, invoice_date = COALESCE(invoice_date, $3::date) WHERE id = $1`, [
+        bookingId,
+        number,
+        todayNairobi(),
+      ]);
+      await recordInvoiceRevision(client, bookingId, before, by);
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    if ((error as { code?: string }).code === "23505") throw staffError("Invoice #" + number + " is already used by another booking.", 400);
+    throw error;
+  } finally {
+    client.release();
+  }
+  const booking = (await listBookingById(bookingId))!;
+  const vehicle = booking.vehicleId ? vehicleById(booking.vehicleId) : null;
+  return { booking, vehicleMake: vehicle?.make || booking.model };
+}
+
+// How bookings were made (Homer, 10 Dec 2026): on the website or on the back end. Just a count to look at.
+// Counts bookings by the day they were made (Nairobi time); cancelled bookings and quote requests are left out.
+export type SourceStat = { period: "month" | "lastMonth" | "year" | "all"; website: number; desk: number };
+export async function bookingSourceStats(): Promise<SourceStat[]> {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const result = await db.query<{ period: SourceStat["period"]; website: string; desk: string }>(
+    `WITH b AS (
+       SELECT (created_at AT TIME ZONE 'Africa/Nairobi')::date AS made, source = 'desk' AS desk
+         FROM bookings WHERE parent_id IS NULL AND status IN ('pending', 'confirmed')
+     ), t AS (SELECT (now() AT TIME ZONE 'Africa/Nairobi')::date AS today)
+     SELECT p.period,
+            count(*) FILTER (WHERE NOT b.desk AND p.since <= b.made AND b.made < p.until) AS website,
+            count(*) FILTER (WHERE b.desk AND p.since <= b.made AND b.made < p.until) AS desk
+       FROM t CROSS JOIN LATERAL (VALUES
+              ('month', date_trunc('month', t.today)::date, (date_trunc('month', t.today) + interval '1 month')::date),
+              ('lastMonth', (date_trunc('month', t.today) - interval '1 month')::date, date_trunc('month', t.today)::date),
+              ('year', date_trunc('year', t.today)::date, (date_trunc('year', t.today) + interval '1 year')::date),
+              ('all', '1900-01-01'::date, '2999-01-01'::date)
+            ) AS p(period, since, until)
+       LEFT JOIN b ON true
+      GROUP BY p.period`,
+  );
+  const order: SourceStat["period"][] = ["month", "lastMonth", "year", "all"];
+  return order.map((period) => {
+    const row = result.rows.find((r) => r.period === period);
+    return { period, website: Number(row?.website || 0), desk: Number(row?.desk || 0) };
+  });
+}
+
+// Homer, James or Joyce correct a booking's pro-forma number (Homer, 10 Dec 2026: in case the system gets one
+// wrong). Pro-forma numbers stay unique; new ones carry on from the highest.
+export async function setProformaNumber(bookingId: string, raw: unknown, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That booking was not found.", 404);
+  const text = String(raw ?? "").trim().replace(/^(pf|pro-?\s?forma)?[\s#-]*/i, "");
+  if (!/^\d{1,9}$/.test(text) || Number(text) < 1) throw staffError("Enter the pro-forma number as a whole number, e.g. 1005.", 400);
+  const number = Number(text);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`SELECT pg_advisory_xact_lock(726001)`);
+    const found = await client.query<{ proforma_number: number | null }>(`SELECT proforma_number FROM bookings WHERE id = $1 AND parent_id IS NULL FOR UPDATE`, [bookingId]);
+    if (!found.rows[0]) throw staffError("That booking was not found.", 404);
+    if (found.rows[0].proforma_number !== number) {
+      const taken = await client.query<{ reference: string }>(`SELECT reference FROM bookings WHERE proforma_number = $1 AND id <> $2`, [number, bookingId]);
+      if (taken.rows[0]) throw staffError("Pro-forma #" + number + " is already used by " + taken.rows[0].reference + ".", 400);
+      await client.query(
+        `UPDATE bookings SET proforma_number = $2, proforma_date = COALESCE(proforma_date, $3::date),
+                staff_note = TRIM(BOTH ' ' FROM COALESCE(staff_note, '') || $4) WHERE id = $1`,
+        [bookingId, number, todayNairobi(), " Pro-forma number " + (found.rows[0].proforma_number ?? "none") + " → " + number + " by " + by.slice(0, 60) + "."],
+      );
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    if ((error as { code?: string }).code === "23505") throw staffError("Pro-forma #" + number + " is already used by another booking.", 400);
+    throw error;
+  } finally {
+    client.release();
+  }
+  const booking = (await listBookingById(bookingId))!;
+  const vehicle = booking.vehicleId ? vehicleById(booking.vehicleId) : null;
+  return { booking, vehicleMake: vehicle?.make || booking.model };
+}
+
+const INVOICE_REVISIONS_SQL = `(SELECT json_agg(json_build_object('version', r.version, 'at', r.changed_at, 'by', r.changed_by, 'changes', r.changes) ORDER BY r.version)
+              FROM invoice_revisions r WHERE r.booking_id = bookings.id) AS invoice_revisions`;
+
+// ---------- Invoice versions ----------
+// What an invoice shows, read inside the edit's transaction before and after the change.
+type InvoiceSnapshot = {
+  invoice_number: number | null;
+  vehicle_id: string | null;
+  customer_name: string;
+  pickup_on: string;
+  return_on: string;
+  pickup_time: string;
+  return_time: string;
+  hire_total: number;
+  insurance_total: number;
+  delivery_fee: number | null;
+  discount: number;
+  total_due: number;
+  insurer: Record<string, unknown> | null;
+};
+
+async function invoiceSnapshot(client: PoolClient, id: string): Promise<InvoiceSnapshot | null> {
+  const found = await client.query<InvoiceSnapshot>(
+    `SELECT invoice_number, vehicle_id, customer_name, pickup_on::text, return_on::text, pickup_time, return_time,
+            hire_total, insurance_total, delivery_fee, discount, total_due, insurer
+     FROM bookings WHERE id = $1`,
+    [id],
+  );
+  return found.rows[0] || null;
+}
+
+const INSURER_LABELS: Record<string, string> = {
+  company: "Company",
+  kraPin: "KRA PIN",
+  address: "Company address",
+  contactName: "Contact",
+  contactPhone: "Contact phone",
+  contactEmail: "Contact email",
+  claimRef: "Claim / LPO ref",
+  authorisedBy: "Authorised by",
+  authorisedOn: "Authorised on",
+  authorisedHow: "How authorised",
+  authorisationRef: "Authorisation ref",
+  paymentDays: "Payment days",
+  claimVehicleReg: "Insured vehicle",
+  claimVehicleMake: "Insured vehicle make",
+};
+
+// The changes in plain words, e.g. "Return 12 Dec → 19 Dec; Total KSh 30,000 → KSh 45,000".
+export function invoiceChanges(before: InvoiceSnapshot, after: InvoiceSnapshot): string[] {
+  const changes: string[] = [];
+  const when = (day: string, time: string) => formatDayShort(day) + (time ? " " + time : "");
+  if (before.pickup_on !== after.pickup_on || before.pickup_time !== after.pickup_time) {
+    changes.push("Pick-up " + when(before.pickup_on, before.pickup_time) + " → " + when(after.pickup_on, after.pickup_time));
+  }
+  if (before.return_on !== after.return_on || before.return_time !== after.return_time) {
+    changes.push("Return " + when(before.return_on, before.return_time) + " → " + when(after.return_on, after.return_time));
+  }
+  if (before.vehicle_id !== after.vehicle_id) {
+    const plate = (vid: string | null) => (vid ? vehicleById(vid)?.plate || vid : "none");
+    changes.push("Vehicle " + plate(before.vehicle_id) + " → " + plate(after.vehicle_id));
+  }
+  if (before.invoice_number !== null && after.invoice_number !== null && before.invoice_number !== after.invoice_number) {
+    changes.push("Invoice number #" + before.invoice_number + " → #" + after.invoice_number);
+  }
+  if (before.customer_name !== after.customer_name) changes.push("Driver " + before.customer_name + " → " + after.customer_name);
+  const money: [keyof InvoiceSnapshot, string][] = [
+    ["hire_total", "Car rental"],
+    ["insurance_total", "Damage waiver"],
+    ["delivery_fee", "Delivery"],
+    ["discount", "Discount"],
+    ["total_due", "Total"],
+  ];
+  for (const [key, label] of money) {
+    const a = Number(before[key] || 0);
+    const b = Number(after[key] || 0);
+    if (a !== b) changes.push(label + " " + ksh(a) + " → " + ksh(b));
+  }
+  const ins = (snap: InvoiceSnapshot) => (snap.insurer && typeof snap.insurer === "object" ? snap.insurer : null);
+  const bi = ins(before);
+  const ai = ins(after);
+  if (!bi && ai) changes.push("Now billed to " + String(ai.company || "an insurance company"));
+  else if (bi && !ai) changes.push("No longer billed to " + String(bi.company || "the insurance company"));
+  else if (bi && ai) {
+    for (const [key, label] of Object.entries(INSURER_LABELS)) {
+      const a = String(bi[key] ?? "").trim();
+      const b = String(ai[key] ?? "").trim();
+      if (a !== b) changes.push(label + " " + (a || "–") + " → " + (b || "–"));
+    }
+  }
+  return changes;
+}
+
+// Called inside the edit's transaction. Only bookings that already have an invoice number get a new version.
+async function recordInvoiceRevision(client: PoolClient, id: string, before: InvoiceSnapshot | null, by: string) {
+  if (!before || before.invoice_number === null) return;
+  const after = await invoiceSnapshot(client, id);
+  if (!after) return;
+  const changes = invoiceChanges(before, after);
+  if (!changes.length) return;
+  const bumped = await client.query<{ invoice_version: number }>(
+    `UPDATE bookings SET invoice_version = invoice_version + 1, invoice_revised_on = $2::date WHERE id = $1 RETURNING invoice_version`,
+    [id, todayNairobi()],
+  );
+  await client.query(
+    `INSERT INTO invoice_revisions (booking_id, version, changed_by, changes) VALUES ($1, $2, $3, $4)
+     ON CONFLICT (booking_id, version) DO UPDATE SET changed_at = now(), changed_by = EXCLUDED.changed_by, changes = EXCLUDED.changes`,
+    [id, bumped.rows[0].invoice_version, by.slice(0, 60), changes.join("; ").slice(0, 2000)],
+  );
+}
+
+// Bookings with an invoice number, for the invoice folder and the invoice search (any age).
+async function invoicedBookings(where: string, params: unknown[], withProforma = false): Promise<StaffBooking[]> {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const result = await db.query(
+    `SELECT id, reference, vehicle_id, model_name, customer_name, email, phone,
+            pickup_on::text, return_on::text, pickup_time, return_time, pickup_location,
+            delivery_mode, delivery_summary, delivery_detail, delivery_manual,
+            days, daily_rate, hire_total, insurance_total, delivery_fee, total_due,
+            ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
+            source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
+            overlap_approved, overlap_note, overlap_by, insurer, customer_pin, invoice_number, invoice_date::text, proforma_number, proforma_date::text,
+            invoice_version, invoice_revised_on::text, ${INVOICE_REVISIONS_SQL},
+            EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation
+     FROM bookings WHERE ${withProforma ? "(invoice_number IS NOT NULL OR proforma_number IS NOT NULL)" : "invoice_number IS NOT NULL"} AND ${where}
+     ORDER BY invoice_date DESC NULLS LAST, invoice_number DESC
+     LIMIT 500`,
+    params,
+  );
+  return attachExtras(result.rows.map((row) => mapStaff(row)));
+}
+
+// Customer log → All bookings (Homer, 9 Dec 2026): every booking ever made, newest pick-up first, 50 at a time,
+// with a search across name, phone, email, reference, number plate, invoice number and insurance company.
+export async function bookingHistory(rawQuery: unknown, rawOffset: unknown) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const query = String(rawQuery ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+  const offset = Math.max(0, Math.min(100000, Math.floor(Number(rawOffset) || 0)));
+  const like = "%" + query.replace(/[\\%_]/g, (c) => "\\" + c) + "%";
+  const digits = query.replace(/^(inv)?[\s#-]*/i, "");
+  const plain = query.replace(/\s/g, "");
+  const result = await db.query(
+    `SELECT b.id, b.reference, b.vehicle_id, b.model_name, b.customer_name, b.email, b.phone,
+            b.pickup_on::text, b.return_on::text, b.pickup_time, b.return_time, b.pickup_location,
+            b.delivery_mode, b.delivery_summary, b.delivery_detail, b.delivery_manual,
+            b.days, b.daily_rate, b.hire_total, b.insurance_total, b.delivery_fee, b.total_due,
+            b.ooh, b.ooh_note, b.mpesa_code, b.status, b.staff_note, b.created_at, b.amount_paid, b.payment_log, b.price_set_by,
+            b.source, COALESCE(b.held_at, b.created_at) AS held_at, b.discount, b.discount_note, b.discount_by, b.discount_at,
+            b.overlap_approved, b.overlap_note, b.overlap_by, b.insurer, b.customer_pin, b.invoice_number, b.invoice_date::text, b.proforma_number, b.proforma_date::text,
+            b.invoice_version, b.invoice_revised_on::text,
+            (SELECT json_agg(json_build_object('version', r.version, 'at', r.changed_at, 'by', r.changed_by, 'changes', r.changes) ORDER BY r.version)
+              FROM invoice_revisions r WHERE r.booking_id = b.id) AS invoice_revisions,
+            EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = b.id) AS has_authorisation,
+            COUNT(*) OVER () AS total_count
+     FROM bookings b LEFT JOIN vehicles v ON v.id = b.vehicle_id
+     WHERE b.parent_id IS NULL AND ($1 = ''
+        OR b.customer_name ILIKE $2 OR b.email ILIKE $2 OR b.reference ILIKE $2 OR b.model_name ILIKE $2
+        OR regexp_replace(b.phone, '\\D', '', 'g') LIKE '%' || NULLIF(regexp_replace($1, '\\D', '', 'g'), '') || '%'
+        OR replace(v.plate, ' ', '') ILIKE '%' || $3 || '%'
+        OR COALESCE(b.insurer->>'company', '') ILIKE $2
+        OR b.invoice_number::text = $4 OR b.proforma_number::text = $4)
+     ORDER BY b.pickup_on DESC, b.created_at DESC
+     LIMIT 50 OFFSET $5`,
+    [query, like, plain, digits, offset],
+  );
+  return {
+    total: result.rows.length ? Number(result.rows[0].total_count) : 0,
+    bookings: await attachExtras(result.rows.map((row) => mapStaff(row))),
+  };
+}
+
+// Every invoice made for one vehicle, newest first (Vehicle records → Invoices folder).
+export function invoicesForVehicle(vehicleId: string) {
+  return invoicedBookings("vehicle_id = $1", [vehicleId]);
+}
+
+// Customer log → Find an invoice: the booking with that invoice number, however old.
+export async function findInvoice(raw: unknown) {
+  // "23151", "#23151", "INV-23151", or a pro-forma number ("1001", "PF-1001", "pro-forma 1001").
+  const number = Number(String(raw ?? "").replace(/^\s*(inv|pf|pro-?\s?forma)?[\s#-]*/i, "").trim());
+  if (!Number.isInteger(number) || number < 1 || number > 2_000_000_000) return [];
+  return invoicedBookings("(invoice_number = $1 OR proforma_number = $1)", [number], true);
+}
+
+async function listBookingById(id: string): Promise<StaffBooking | null> {
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const result = await db.query(
+    `SELECT id, reference, vehicle_id, model_name, customer_name, email, phone,
+            pickup_on::text, return_on::text, pickup_time, return_time, pickup_location,
+            delivery_mode, delivery_summary, delivery_detail, delivery_manual,
+            days, daily_rate, hire_total, insurance_total, delivery_fee, total_due,
+            ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
+            source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
+            overlap_approved, overlap_note, overlap_by, insurer, customer_pin, invoice_number, invoice_date::text, proforma_number, proforma_date::text,
+            invoice_version, invoice_revised_on::text, ${INVOICE_REVISIONS_SQL},
+            EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation
+     FROM bookings WHERE id = $1`,
+    [id],
+  );
+  return result.rows[0] ? (await attachExtras([mapStaff(result.rows[0])]))[0] : null;
+}
+
+// The insurance company's authorisation file (PDF or photo), at most 4 MB.
+export const AUTHORISATION_TYPES = ["application/pdf", "image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"];
+
+export async function saveInsurerAuthorisation(bookingId: string, file: { bytes: Buffer; mime: string; name: string }, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!AUTHORISATION_TYPES.includes(file.mime)) throw staffError("Attach a PDF or a photo (JPG, PNG, WebP or HEIC).", 400);
+  if (!file.bytes.length || file.bytes.length > 4 * 1024 * 1024) throw staffError("The file must be smaller than 4 MB.", 400);
+  const found = await db.query(`SELECT insurer FROM bookings WHERE id = $1`, [bookingId]);
+  if (!found.rows[0]) throw staffError("That booking was not found.", 404);
+  if (!found.rows[0].insurer) throw staffError("Tick Insurance company booking first, in Edit.", 400);
+  await db.query(
+    `INSERT INTO insurer_authorisations (booking_id, file, mime, file_name, uploaded_by) VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (booking_id) DO UPDATE SET file = EXCLUDED.file, mime = EXCLUDED.mime, file_name = EXCLUDED.file_name,
+       uploaded_by = EXCLUDED.uploaded_by, uploaded_at = now()`,
+    [bookingId, file.bytes, file.mime, file.name.slice(0, 120), by],
+  );
+  return { ok: true };
+}
+
+export async function readInsurerAuthorisation(bookingId: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That file was not found.", 404);
+  const found = await db.query(`SELECT file, mime, file_name FROM insurer_authorisations WHERE booking_id = $1`, [bookingId]);
+  if (!found.rows[0]) throw staffError("That file was not found.", 404);
+  return { bytes: found.rows[0].file as Buffer, mime: String(found.rows[0].mime), name: String(found.rows[0].file_name || "authorisation") };
+}
+
+// ---------- Regular customers and companies (Homer, 10 Dec 2026) ----------
+
+export type DirectoryEntry = {
+  id: number;
+  name: string;
+  insurer: boolean;
+  kraPin: string;
+  address: string;
+  contactName: string;
+  contactPhone: string;
+  contactEmail: string;
+  phone: string;
+  email: string;
+  paymentDays: number | null;
+  source: string;
+};
+
+const nameKey = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+
+function cleanPin(raw: unknown) {
+  const pin = String(raw ?? "").toUpperCase().replace(/\s/g, "").slice(0, 20);
+  if (!pin) return "";
+  if (!/^[A-Z]\d{9}[A-Z]$/.test(pin)) throw staffError("Enter the KRA PIN as a letter, 9 digits and a letter (e.g. P051234567C), or leave it blank.", 400);
+  return pin;
+}
+
+function mapDirectory(row: Record<string, unknown>): DirectoryEntry {
+  return {
+    id: Number(row.id),
+    name: String(row.name),
+    insurer: Boolean(row.insurer),
+    kraPin: String(row.kra_pin || ""),
+    address: String(row.address || ""),
+    contactName: String(row.contact_name || ""),
+    contactPhone: String(row.contact_phone || ""),
+    contactEmail: String(row.contact_email || ""),
+    phone: String(row.phone || ""),
+    email: String(row.email || ""),
+    paymentDays: row.payment_days === null || row.payment_days === undefined ? null : Number(row.payment_days),
+    source: String(row.source || ""),
+  };
+}
+
+// Saves a desk booking's customer, or its insurance company, for next time (inside the booking's transaction).
+// Blank details never overwrite saved ones.
+async function rememberCustomer(
+  client: PoolClient,
+  who: { insurer: InsurerDetails } | { name: string; phone: string; email: string; kraPin: string },
+  by: string,
+) {
+  const entry =
+    "insurer" in who
+      ? {
+          name: who.insurer.company,
+          insurer: true,
+          kraPin: who.insurer.kraPin,
+          address: who.insurer.address,
+          contactName: who.insurer.contactName,
+          contactPhone: who.insurer.contactPhone,
+          contactEmail: who.insurer.contactEmail,
+          phone: "",
+          email: "",
+          paymentDays: who.insurer.paymentDays || null,
+        }
+      : { name: who.name, insurer: false, kraPin: who.kraPin, address: "", contactName: "", contactPhone: "", contactEmail: "", phone: who.phone, email: who.email, paymentDays: null };
+  const key = nameKey(entry.name);
+  if (key.length < 2) return;
+  // Same company under a slightly different name: matched by its KRA PIN.
+  const byPin = entry.kraPin
+    ? await client.query<{ id: number }>(`SELECT id FROM customer_directory WHERE kra_pin = $1 ORDER BY id LIMIT 1`, [entry.kraPin])
+    : { rows: [] as { id: number }[] };
+  const sets = `insurer = customer_directory.insurer OR $3,
+       kra_pin = COALESCE(NULLIF($4, ''), customer_directory.kra_pin),
+       address = COALESCE(NULLIF($5, ''), customer_directory.address),
+       contact_name = COALESCE(NULLIF($6, ''), customer_directory.contact_name),
+       contact_phone = COALESCE(NULLIF($7, ''), customer_directory.contact_phone),
+       contact_email = COALESCE(NULLIF($8, ''), customer_directory.contact_email),
+       phone = COALESCE(NULLIF($9, ''), customer_directory.phone),
+       email = COALESCE(NULLIF($10, ''), customer_directory.email),
+       payment_days = COALESCE($11, customer_directory.payment_days),
+       updated_at = now(), updated_by = $12`;
+  const values = [entry.insurer, entry.kraPin, entry.address, entry.contactName, entry.contactPhone, entry.contactEmail, entry.phone, entry.email, entry.paymentDays, by.slice(0, 60)];
+  if (byPin.rows[0]) {
+    await client.query(`UPDATE customer_directory SET ${sets} WHERE id = $1 AND $2::text IS NOT NULL`, [byPin.rows[0].id, key, ...values]);
+    return;
+  }
+  await client.query(
+    `INSERT INTO customer_directory (name, name_key, insurer, kra_pin, address, contact_name, contact_phone, contact_email, phone, email, payment_days, updated_by, source)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'booking')
+     ON CONFLICT (name_key) DO UPDATE SET ${sets.replace(/\$(\d+)/g, (_, n) => "EXCLUDED." + ["", "name", "name_key", "insurer", "kra_pin", "address", "contact_name", "contact_phone", "contact_email", "phone", "email", "payment_days", "updated_by"][Number(n)])}`,
+    [entry.name.slice(0, 120), key, ...values],
+  );
+}
+
+// Search: kind "insurer" lists insurance companies (all of them when nothing is typed); kind "customer" finds
+// regular customers and companies once at least 2 letters are typed.
+export async function searchDirectory(rawQuery: unknown, kind: "insurer" | "customer" | "all"): Promise<DirectoryEntry[]> {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const q = String(rawQuery ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
+  if (kind === "customer" && q.length < 2) return [];
+  const words = nameKey(q).split(" ").filter(Boolean);
+  const params: unknown[] = [];
+  const where: string[] = [];
+  if (kind === "insurer") where.push("insurer");
+  if (kind === "customer") where.push("NOT insurer");
+  for (const word of words) {
+    params.push("%" + word + "%");
+    const n = params.length;
+    where.push(`(name_key LIKE $${n} OR lower(contact_name) LIKE $${n} OR lower(kra_pin) LIKE $${n} OR regexp_replace(phone, '\\D', '', 'g') LIKE $${n})`);
+  }
+  params.push(kind === "all" ? 1000 : kind === "insurer" ? 200 : 12);
+  const result = await db.query(
+    `SELECT * FROM customer_directory ${where.length ? "WHERE " + where.join(" AND ") : ""}
+     ORDER BY (name_key LIKE $${params.length + 1}) DESC, name ASC LIMIT $${params.length}`,
+    [...params, (words[0] || "") + "%"],
+  );
+  return result.rows.map(mapDirectory);
+}
+
+// Upload the company list spreadsheet (.xlsx): every company with a KRA PIN is added, or updated if it's there
+// already (matched by its PIN, then its name). Insurance companies are picked out by name.
+export async function importDirectory(bytes: Buffer, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const { readXlsx, companiesFromSheets, looksLikeInsurer } = await import("./xlsxRead");
+  let found: ReturnType<typeof companiesFromSheets>;
+  try {
+    found = companiesFromSheets(readXlsx(bytes));
+  } catch {
+    throw staffError("That file could not be read. Upload the company list as an Excel (.xlsx) file.", 400);
+  }
+  if (!found.length) throw staffError("No companies with a KRA PIN were found in that file (a name next to its PIN).", 400);
+  const client = await db.connect();
+  let added = 0;
+  let updated = 0;
+  try {
+    await client.query("BEGIN");
+    const seen = new Set<string>();
+    const counted = new Set<string>();
+    for (const company of found) {
+      const key = company.kraPin + "|" + nameKey(company.name);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const before = await client.query<{ id: number; insurer: boolean }>(
+        `SELECT id, insurer FROM customer_directory WHERE kra_pin = $1 OR name_key = $2 ORDER BY id LIMIT 1`,
+        [company.kraPin, nameKey(company.name)],
+      );
+      await rememberCustomer(
+        client,
+        looksLikeInsurer(company.name)
+          ? { insurer: { ...emptyInsurer(), company: company.name, kraPin: company.kraPin, contactName: company.contactName, paymentDays: 0 } }
+          : { name: company.name, phone: "", email: "", kraPin: company.kraPin },
+        by,
+      );
+      if (!looksLikeInsurer(company.name) && company.contactName) {
+        await client.query(`UPDATE customer_directory SET contact_name = $2 WHERE kra_pin = $1 AND contact_name = ''`, [company.kraPin, company.contactName]);
+      }
+      // A company already on the list keeps its place in or out of the insurance company list (it may have been
+      // moved by hand).
+      if (before.rows[0]) {
+        await client.query(`UPDATE customer_directory SET insurer = $2 WHERE id = $1`, [before.rows[0].id, before.rows[0].insurer]);
+      }
+      if (counted.has(company.kraPin)) continue;
+      counted.add(company.kraPin);
+      if (before.rows.length) updated += 1;
+      else added += 1;
+    }
+    await client.query(`UPDATE customer_directory SET source = 'list' WHERE source = 'booking' AND updated_by = $1 AND updated_at > now() - interval '1 minute'`, [by.slice(0, 60)]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+  const insurers = await db.query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM customer_directory WHERE insurer`);
+  const total = await db.query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM customer_directory`);
+  return { added, updated, insurers: insurers.rows[0].n, total: total.rows[0].n };
+}
+
+// Add a company by hand (Homer, 10 Dec 2026), in Customer log → Companies. A company already on the list (same
+// name or KRA PIN) is not added twice.
+export async function addDirectoryEntry(raw: Record<string, unknown>, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const text = (key: string, max = 120) => String(raw[key] ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+  const name = text("name");
+  const key = nameKey(name);
+  if (key.length < 2) throw staffError("Enter the company name.", 400);
+  const insurer = raw.insurer === true;
+  const kraPin = cleanPin(raw.kraPin);
+  const email = text("email");
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw staffError("Check the email address.", 400);
+  const phone = text("phone", 40);
+  const days = text("paymentDays", 4);
+  if (days && !/^\d{1,3}$/.test(days)) throw staffError("Enter the days to pay as a number, e.g. 30, or leave it blank.", 400);
+  const same = await db.query<{ name: string }>(
+    `SELECT name FROM customer_directory WHERE name_key = $1 OR ($2 <> '' AND kra_pin = $2) ORDER BY id LIMIT 1`,
+    [key, kraPin],
+  );
+  if (same.rows[0]) throw staffError(same.rows[0].name + " is already on the list. Search for it below.", 400);
+  const saved = await db.query(
+    `INSERT INTO customer_directory (name, name_key, insurer, kra_pin, address, contact_name, contact_phone, contact_email, phone, email, payment_days, updated_by, source)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'manual') RETURNING *`,
+    [
+      name,
+      key,
+      insurer,
+      kraPin,
+      text("address", 200),
+      text("contactName"),
+      insurer ? phone : "",
+      insurer ? email : "",
+      insurer ? "" : phone,
+      insurer ? "" : email,
+      days ? Number(days) : null,
+      by.slice(0, 60),
+    ],
+  );
+  return mapDirectory(saved.rows[0]);
+}
+
+// Move a company into or out of the insurance company list.
+export async function setDirectoryInsurer(id: unknown, insurer: boolean, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const saved = await db.query(`UPDATE customer_directory SET insurer = $2, updated_at = now(), updated_by = $3 WHERE id = $1 RETURNING *`, [
+    Number(id) || 0,
+    insurer,
+    by.slice(0, 60),
+  ]);
+  if (!saved.rows[0]) throw staffError("That company was not found.", 404);
+  return mapDirectory(saved.rows[0]);
+}
+
+// ---------- Replacement and extra cars on a booking (Homer, 10 Dec 2026) ----------
+
+// The charges of a booking's replacement and extra cars (already in its total_due).
+async function extrasCharge(client: PoolClient, id: string) {
+  const sum = await client.query<{ n: string | null }>(
+    `SELECT SUM(hire_total) AS n FROM bookings WHERE parent_id = $1 AND status <> 'cancelled'`,
+    [id],
+  );
+  return Number(sum.rows[0]?.n || 0);
+}
+
+// Adds each booking's replacement and extra cars (its rows with parent_id), for the desk and the invoice.
+async function attachExtras(bookings: StaffBooking[]): Promise<StaffBooking[]> {
+  const db = pool();
+  if (!db || !bookings.length) return bookings;
+  const result = await db.query(
+    `SELECT id::text, parent_id::text, vehicle_id, model_name, pickup_on::text, return_on::text, pickup_time, return_time,
+            days, hire_total, staff_note
+     FROM bookings
+     WHERE parent_id = ANY($1::uuid[]) AND status <> 'cancelled'
+     ORDER BY pickup_on, pickup_time`,
+    [bookings.map((b) => b.id)],
+  );
+  const byParent = new Map<string, ExtraVehicle[]>();
+  for (const row of result.rows) {
+    const vehicle = row.vehicle_id ? vehicleById(String(row.vehicle_id)) : null;
+    const list = byParent.get(String(row.parent_id)) || [];
+    list.push({
+      id: String(row.id),
+      vehicleId: String(row.vehicle_id || ""),
+      plate: vehicle?.plate || "",
+      make: vehicle?.make || String(row.model_name),
+      model: String(row.model_name),
+      pickup: String(row.pickup_on),
+      returnOn: String(row.return_on),
+      pickTime: String(row.pickup_time),
+      retTime: String(row.return_time),
+      days: Number(row.days),
+      charge: Number(row.hire_total),
+      note: String(row.staff_note || ""),
+    });
+    byParent.set(String(row.parent_id), list);
+  }
+  return bookings.map((b) => (byParent.has(b.id) ? { ...b, extraVehicles: byParent.get(b.id) } : b));
+}
+
+// Adds a replacement or extra car to a held or paid booking, for days within its hire. The car must be free on
+// those days. Its charge is added to the booking's total (so the invoice gets a new version if it has a number).
+export async function addExtraVehicle(
+  parentId: string,
+  raw: { vehicleId?: unknown; pickup?: unknown; returnOn?: unknown; pickTime?: unknown; retTime?: unknown; charge?: unknown; note?: unknown },
+  by: string,
+) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(parentId)) throw staffError("That booking was not found.", 404);
+  const vehicleId = String(raw.vehicleId ?? "");
+  const vehicle = FLEET.find((v) => v.id === vehicleId);
+  if (!vehicle) throw staffError("Choose the car to add.", 400);
+  const pickup = String(raw.pickup ?? "");
+  const returnOn = String(raw.returnOn ?? "");
+  const pickTime = String(raw.pickTime ?? "");
+  const retTime = String(raw.retTime ?? "");
+  if (dayNumber(pickup) === null || dayNumber(returnOn) === null) throw staffError("Choose the days the car is used.", 400);
+  if (returnOn < pickup) throw staffError("The car's return date must be on or after the day it goes out.", 400);
+  if (!(HOURS as readonly string[]).includes(pickTime) || !(HOURS as readonly string[]).includes(retTime)) throw staffError("Choose the times.", 400);
+  const charge = wholeShillings(raw.charge);
+  if (charge === null || charge > 10_000_000) throw staffError("Enter the charge for this car in whole shillings (0 if it's free).", 400);
+  const note = String(raw.note ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+  const days = hireDays(pickup, returnOn, pickTime, retTime);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const found = await client.query<{ status: string; reference: string; vehicle_id: string | null; pickup_on: string; return_on: string; parent_id: string | null }>(
+      `SELECT status, reference, vehicle_id, pickup_on::text, return_on::text, parent_id::text FROM bookings WHERE id = $1 FOR UPDATE`,
+      [parentId],
+    );
+    const parent = found.rows[0];
+    if (!parent || parent.parent_id) throw staffError("That booking was not found.", 404);
+    if (parent.status !== "pending" && parent.status !== "confirmed") throw staffError("Only a held or paid booking can have another car added.", 409);
+    if (pickup < parent.pickup_on || returnOn > parent.return_on) {
+      throw staffError("The car must be used within the hire (" + formatDayShort(parent.pickup_on) + " to " + formatDayShort(parent.return_on) + "). Change the booking's dates first if the hire is longer.", 400);
+    }
+    if (vehicleId === parent.vehicle_id) throw staffError(vehicle.plate + " is already the main car on this booking.", 400);
+    await client.query("SELECT id FROM vehicles WHERE id = $1 FOR UPDATE", [vehicleId]);
+    const clash = await client.query<{ reference: string }>(
+      `SELECT COALESCE(p.reference, b.reference) AS reference FROM bookings b LEFT JOIN bookings p ON p.id = b.parent_id
+       WHERE b.vehicle_id = $1 AND b.status IN ('pending', 'confirmed')
+         AND b.pickup_on < $3::date AND $2::date < CASE WHEN b.return_on > b.pickup_on THEN b.return_on ELSE b.pickup_on + 1 END
+       LIMIT 1`,
+      [vehicleId, pickup, exclusiveEnd(pickup, returnOn)],
+    );
+    if (clash.rows[0]) throw staffError(vehicle.plate + " is booked on those days (" + clash.rows[0].reference + "). Choose another car.", 409);
+    const before = await invoiceSnapshot(client, parentId);
+    const count = await client.query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM bookings WHERE parent_id = $1`, [parentId]);
+    const reference = parent.reference + "-" + (count.rows[0].n + 2);
+    await client.query(
+      `INSERT INTO bookings (id, reference, vehicle_id, model_name, customer_name, email, phone, pickup_on, return_on,
+                             pickup_time, return_time, pickup_location, delivery_mode, delivery_summary, days, daily_rate,
+                             hire_total, insurance_total, total_due, status, source, staff_note, parent_id, amount_paid)
+       SELECT $2, $3, $4, $5, customer_name, email, phone, $6::date, $7::date, $8, $9, pickup_location, 'none',
+              'Replacement or extra car on ' || reference, $10, $11, $12, 0, 0, status, 'desk', $13, id, 0
+       FROM bookings WHERE id = $1`,
+      [
+        parentId,
+        crypto.randomUUID(),
+        reference,
+        vehicleId,
+        vehicle.model,
+        pickup,
+        returnOn,
+        pickTime,
+        retTime,
+        days,
+        days ? Math.round(charge / days) : 0,
+        charge,
+        (note ? note + " · " : "") + "Added by " + by.slice(0, 60),
+      ],
+    );
+    await client.query(`UPDATE bookings SET total_due = total_due + $2 WHERE id = $1`, [parentId, charge]);
+    await recordInvoiceRevision(client, parentId, before, by);
+    await client.query("COMMIT");
+    return { ok: true, reference };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+// Takes a replacement or extra car off a booking: the car is free again and its charge comes off the total.
+export async function removeExtraVehicle(extraId: string, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(extraId)) throw staffError("That car was not found on the booking.", 404);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const found = await client.query<{ parent_id: string | null; hire_total: number; status: string }>(
+      `SELECT parent_id::text, hire_total, status FROM bookings WHERE id = $1 FOR UPDATE`,
+      [extraId],
+    );
+    const row = found.rows[0];
+    if (!row || !row.parent_id || row.status === "cancelled") throw staffError("That car was not found on the booking.", 404);
+    await client.query(`SELECT 1 FROM bookings WHERE id = $1 FOR UPDATE`, [row.parent_id]);
+    const before = await invoiceSnapshot(client, row.parent_id);
+    await client.query(`UPDATE bookings SET status = 'cancelled', staff_note = staff_note || $2 WHERE id = $1`, [extraId, " · Removed by " + by.slice(0, 60)]);
+    await client.query(`UPDATE bookings SET total_due = GREATEST(0, total_due - $2) WHERE id = $1`, [row.parent_id, Number(row.hire_total)]);
+    await recordInvoiceRevision(client, row.parent_id, before, by);
+    await client.query("COMMIT");
+    return { ok: true };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
 }

@@ -17,7 +17,8 @@ function crc32(bytes: Uint8Array) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-export function zip(files: { name: string; text: string }[]): Uint8Array {
+// A file is either text or raw bytes (e.g. a PNG picture in a Word file).
+export function zip(files: ({ name: string; text: string } | { name: string; bytes: Uint8Array })[]): Uint8Array {
   const encoder = new TextEncoder();
   const parts: Uint8Array[] = [];
   const central: Uint8Array[] = [];
@@ -28,7 +29,7 @@ export function zip(files: { name: string; text: string }[]): Uint8Array {
 
   for (const file of files) {
     const name = encoder.encode(file.name);
-    const data = encoder.encode(file.text);
+    const data = "bytes" in file ? file.bytes : encoder.encode(file.text);
     const crc = crc32(data);
     const local = new DataView(new ArrayBuffer(30));
     local.setUint32(0, 0x04034b50, true);

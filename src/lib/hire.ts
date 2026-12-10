@@ -660,6 +660,9 @@ export type AvailabilityResponse = {
 
 export type PublicBookingResult = {
   reference: string;
+  customerName?: string;
+  proformaNumber?: number | null; // the pro-forma invoice the customer can download (from 1000)
+  proformaDate?: string;
   status: "pending" | "quote" | "confirmed";
   manual: boolean;
   model: string;
@@ -724,7 +727,125 @@ export type StaffBooking = {
   overlapApproved?: boolean; // staff approved this booking overlapping another on the same vehicle
   overlapNote?: string;
   overlapBy?: string;
+  insurer?: InsurerDetails | null; // booked by an insurance company (e.g. a backup car); the customer is the driver
+  hasAuthorisation?: boolean; // the company's authorisation (letter, email or LPO) is attached
+  customerPin?: string; // an ordinary booking's company KRA PIN, printed on the invoice
+  extraVehicles?: ExtraVehicle[]; // replacement or extra cars used during the hire (one invoice for all)
+  parentId?: string; // desk calendar only: a replacement or extra car's bar, standing for its main booking
+  invoiceNumber?: number | null; // the final invoice number, given when the car is collected (Customer log)
+  invoiceDate?: string; // YYYY-MM-DD
+  proformaNumber?: number | null; // the pro-forma invoice, numbered from 1000 when the vehicle is held
+  proformaDate?: string; // YYYY-MM-DD
+  invoiceVersion?: number; // 1, then one more each time an edit changes what the invoice shows
+  invoiceRevisedOn?: string; // YYYY-MM-DD of the latest version
+  invoiceRevisions?: { version: number; at: string; by: string; changes: string }[];
 };
+
+// A replacement or extra car used during a hire (Homer, 10 Dec 2026), e.g. a saloon while the hired Prado is
+// repaired. charge: KSh for this car, already in the booking's total.
+export type ExtraVehicle = {
+  id: string;
+  vehicleId: string;
+  plate: string;
+  make: string;
+  model: string;
+  pickup: string;
+  returnOn: string;
+  pickTime: string;
+  retTime: string;
+  days: number;
+  charge: number;
+  note: string;
+};
+
+// Insurance company bookings (Homer, 8 Dec 2026). The company pays after the car is taken, usually within a month,
+// so the booking records who at the company authorised it, and the invoice is addressed to the company.
+export type InsurerDetails = {
+  company: string;
+  kraPin: string;
+  address: string;
+  contactName: string;
+  contactPhone: string;
+  contactEmail: string;
+  claimRef: string; // the company's claim or reference number, printed on the invoice
+  authorisedBy: string; // who at the company authorised the hire
+  authorisedOn: string; // YYYY-MM-DD
+  authorisedHow: string; // Email, Letter, LPO, Phone call
+  authorisationRef: string; // e.g. the LPO number
+  paymentDays: number; // days to pay after the invoice date (usually 30)
+  // The insured's own vehicle, the one the claim is about (Homer, 10 Dec 2026). Optional.
+  claimVehicleReg: string; // e.g. KDA 123B
+  claimVehicleMake: string; // e.g. Toyota Fielder, white
+};
+
+export const INSURER_PAYMENT_DAYS = 30;
+// Pro-forma invoices count up from here (Homer, 10 Dec 2026), separately from the final invoice numbers.
+export const PROFORMA_START = 1000;
+export const AUTHORISED_HOW = ["Email", "Letter", "LPO", "Phone call", "Other"] as const;
+
+export function emptyInsurer(): InsurerDetails {
+  return {
+    company: "",
+    kraPin: "",
+    address: "",
+    contactName: "",
+    contactPhone: "",
+    contactEmail: "",
+    claimRef: "",
+    authorisedBy: "",
+    authorisedOn: "",
+    authorisedHow: "",
+    authorisationRef: "",
+    paymentDays: INSURER_PAYMENT_DAYS,
+    claimVehicleReg: "",
+    claimVehicleMake: "",
+  };
+}
+
+// Checks and tidies the insurance details from the desk. Returns an error message, or the cleaned details.
+export function cleanInsurer(raw: unknown): { insurer: InsurerDetails } | { error: string } {
+  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const t = (key: string, max: number) => String(r[key] ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+  const insurer: InsurerDetails = {
+    company: t("company", 120),
+    kraPin: t("kraPin", 20).toUpperCase().replace(/\s/g, ""),
+    address: t("address", 200),
+    contactName: t("contactName", 120),
+    contactPhone: t("contactPhone", 40),
+    contactEmail: t("contactEmail", 160),
+    claimRef: t("claimRef", 60),
+    authorisedBy: t("authorisedBy", 120),
+    authorisedOn: t("authorisedOn", 10),
+    authorisedHow: t("authorisedHow", 20),
+    authorisationRef: t("authorisationRef", 60),
+    paymentDays: Number(r.paymentDays) > 0 && Number(r.paymentDays) <= 180 ? Math.round(Number(r.paymentDays)) : INSURER_PAYMENT_DAYS,
+    claimVehicleReg: t("claimVehicleReg", 20).toUpperCase(),
+    claimVehicleMake: t("claimVehicleMake", 80),
+  };
+  // Required (Homer, 9 Dec 2026): company name, KRA PIN and claim or reference number. Everything else is optional.
+  if (insurer.company.length < 2) return { error: "Enter the insurance company's name." };
+  if (!insurer.kraPin) return { error: "Enter the company's KRA PIN." };
+  if (!/^[A-Z]\d{9}[A-Z]$/.test(insurer.kraPin)) {
+    return { error: "Enter the company's KRA PIN as a letter, 9 digits and a letter (e.g. P051234567C)." };
+  }
+  if (!insurer.claimRef) return { error: "Enter the claim or reference number." };
+  if (insurer.contactEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(insurer.contactEmail)) {
+    return { error: "Enter a valid email for the company contact, or leave it blank." };
+  }
+  if (insurer.authorisedOn && !/^\d{4}-\d{2}-\d{2}$/.test(insurer.authorisedOn)) return { error: "Choose the date the company authorised the hire." };
+  if (insurer.authorisedHow && !(AUTHORISED_HOW as readonly string[]).includes(insurer.authorisedHow)) insurer.authorisedHow = "Other";
+  return { insurer };
+}
+
+export function insurerAuthorised(insurer: InsurerDetails | null | undefined) {
+  return Boolean(insurer && insurer.authorisedBy && insurer.authorisedOn);
+}
+
+// The date payment is due on an invoice: the invoice date plus the company's payment days (or the invoice date).
+export function invoiceDueDate(booking: Pick<StaffBooking, "insurer" | "invoiceDate">) {
+  if (!booking.invoiceDate) return "";
+  return booking.insurer ? addDays(booking.invoiceDate, booking.insurer.paymentDays || INSURER_PAYMENT_DAYS) : booking.invoiceDate;
+}
 
 export type PaymentEntry = { code: string; amount: number; by: string; at: string };
 

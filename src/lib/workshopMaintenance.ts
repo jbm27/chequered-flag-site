@@ -279,3 +279,46 @@ export async function fleetMaintenanceCost(from: string, to: string): Promise<Fl
   const parts = await eachPlate(async (plate) => invoiceTotalInPeriod(await maintenanceForPlate(plate), from, to));
   return summarisePlateCosts(plates, parts);
 }
+
+// Workshop ("ws") days for the performance report (Homer, 8 Dec 2026): each day from the job's date in to its
+// date out. A job still open counts up to today; a job with no date out that looks finished counts its first day only.
+const FINISHED = /complete|closed|invoic|collect|done|paid|released/i;
+
+function isoDay(value: string | null) {
+  const day = (value || "").slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : null;
+}
+
+function nextDay(iso: string) {
+  return new Date(Date.parse(iso + "T00:00:00Z") + 864e5).toISOString().slice(0, 10);
+}
+
+export function workshopDaysInPeriod(history: WorkshopHistory, from: string, to: string, today: string): string[] | null {
+  if (history.state === "unavailable") return null;
+  const jobs = history.state === "record" ? history.jobs : [];
+  const days = new Set<string>();
+  for (const job of jobs) {
+    const start = isoDay(job.dateIn);
+    if (!start) continue;
+    let end = isoDay(job.dateOut);
+    if (!end) end = job.status && FINISHED.test(job.status) ? start : today;
+    if (end < start) end = start;
+    let guard = 0;
+    for (let d = start; d <= end && guard < 400; d = nextDay(d), guard += 1) {
+      if (d >= from && d <= to && d <= today) days.add(d);
+    }
+  }
+  return Array.from(days).sort();
+}
+
+export type FleetWorkshopDays = { state: "ok" | "unavailable"; byPlate: Record<string, string[] | null> };
+
+export async function fleetWorkshopDays(from: string, to: string, today: string): Promise<FleetWorkshopDays> {
+  const plates = FLEET.map((vehicle) => vehicle.plate);
+  const parts = await eachPlate(async (plate) => workshopDaysInPeriod(await maintenanceForPlate(plate), from, to, today));
+  const byPlate: Record<string, string[] | null> = {};
+  plates.forEach((plate, index) => {
+    byPlate[plate] = parts[index] ?? null;
+  });
+  return { state: parts.some((part) => part === null) ? "unavailable" : "ok", byPlate };
+}

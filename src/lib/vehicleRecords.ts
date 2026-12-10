@@ -34,4 +34,5 @@ export const VEHICLE_RECORDS: Record<string, { year: number | null; km: number |
   v30: { year: 2006, km: 129599 }, // KBW 554A
   v31: { year: 2008, km: 152287 }, // KCE 132P
   v33: { year: 2004, km: 229198 }, // KAU 675F
+  kdy573m: { year: null, km: 85365 }, // KDY 573M (added 10 Dec 2026)
 };

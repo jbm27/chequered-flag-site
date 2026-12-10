@@ -5,6 +5,7 @@ import { mpesaCodeHint } from "../lib/payments";
 import Marked from "./Marked";
 import DeskPlateChoice, { clashesFor } from "./DeskPlateChoice";
 import PinPicker from "./PinPicker";
+import { BookingKind, ClaimVehicle, CustomerNameInput, InsuranceSection, InsurerAuthorisation, InsurerCompany } from "./DeskInsurerFields";
 import {
   addDays,
   dateProblem,
@@ -20,6 +21,7 @@ import {
   todayNairobi,
   type Pin,
   type PublicBookingResult,
+  type InsurerDetails,
   type StaffBooking,
 } from "../lib/hire";
 
@@ -93,12 +95,15 @@ export default function DeskAddBooking({
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [email, setEmail] = useState("");
+  const [customerPin, setCustomerPin] = useState("");
   const [insure, setInsure] = useState(false);
   const [oohNote, setOohNote] = useState("");
   const [paid, setPaid] = useState(false);
   const [paidSoFar, setPaidSoFar] = useState("");
   const [mpesaCode, setMpesaCode] = useState("");
   const [staffNote, setStaffNote] = useState("");
+  // Booked by an insurance company (Homer, 8 Dec 2026): null for an ordinary customer.
+  const [insurer, setInsurer] = useState<InsurerDetails | null>(null);
   // Custom daily rate (Homer, 7 Dec 2026): e.g. insurance companies' backup cars at their agreed lower rate.
   const [customRate, setCustomRate] = useState("");
   const [terms, setTerms] = useState(false);
@@ -165,6 +170,7 @@ export default function DeskAddBooking({
     if (!paid && paidAmount > total) {
       return setError("The amount paid so far cannot be more than the total of " + ksh(total) + ".");
     }
+    if (insurer && insurer.company.trim().length < 2) return setError("Enter the insurance company's name, or untick Booked by an insurance company.");
     if (!terms) return setError("Tick the box to confirm the driver requirements were explained.");
     setSaving(true);
     try {
@@ -188,6 +194,8 @@ export default function DeskAddBooking({
           },
           deliveryFee: usesAddress ? feeText : "",
           customRate: rateText,
+          insurer: insurer || undefined,
+          customerPin: insurer ? "" : customerPin,
           insure,
           name,
           email,
@@ -213,21 +221,8 @@ export default function DeskAddBooking({
     }
   }
 
-  return (
-    <section className="mb-[22px] rounded-xl border-2 border-[#171717] bg-white p-[22px]">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 className="text-[22px] font-bold tracking-[-0.02em]">Add a booking</h2>
-          <p className="mt-1 max-w-[720px] text-sm text-[#595959]">
-            For bookings taken by phone or in person. It uses the same checks and prices as the website and holds a free
-            vehicle of the chosen model. Email and mobile number are optional here.
-          </p>
-        </div>
-        <button type="button" onClick={onClose} className={btnLight}>
-          Close
-        </button>
-      </div>
-
+  const vehicleBlock = (
+    <>
       <div className="mt-4 grid gap-3.5 [grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr))]">
         <div>
           <label htmlFor="nbModel" className={label}>
@@ -324,6 +319,10 @@ export default function DeskAddBooking({
         </div>
       </div>
 
+    </>
+  );
+  const placesBlock = (
+    <>
       {/* Pick-up and drop-off: the branch, or an address found on the map (priced as on the website) */}
       <div className="mt-3.5 rounded-lg border border-[#e5e5e5] bg-[#fafaf8] p-3.5">
         <strong className="block text-sm">Pick-up and drop-off</strong>
@@ -396,6 +395,10 @@ export default function DeskAddBooking({
         )}
       </div>
 
+    </>
+  );
+  const oohBlock = (
+    <>
       {hours.any && (
         <div className="mt-3.5 rounded-lg border border-[#f3d57a] bg-[#fef7e0] p-3.5 text-sm text-[#5f4b00]">
           {hours.pick && (
@@ -415,12 +418,31 @@ export default function DeskAddBooking({
         </div>
       )}
 
+    </>
+  );
+  const customerBlock = (
+    <>
       <div className="mt-3.5 grid gap-3.5 [grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr))]">
         <div>
           <label htmlFor="nbName" className={label}>
-            Customer name
+            {insurer ? "Driver taking the car" : "Customer name"}
           </label>
-          <input id="nbName" value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" className={input} />
+          {insurer ? (
+            <input id="nbName" value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" className={input} />
+          ) : (
+            <CustomerNameInput
+              id="nbName"
+              value={name}
+              onChange={setName}
+              onPick={(c) => {
+                setName(c.name);
+                setPhone(c.phone || phone);
+                setEmail(c.email || email);
+                setCustomerPin(c.kraPin || "");
+              }}
+              className={input}
+            />
+          )}
         </div>
         <div>
           <label htmlFor="nbPhone" className={label}>
@@ -434,6 +456,14 @@ export default function DeskAddBooking({
           </label>
           <input id="nbEmail" type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="off" className={input} />
         </div>
+        {!insurer && (
+          <div>
+            <label htmlFor="nbPin" className={label}>
+              Company KRA PIN (optional, for the invoice)
+            </label>
+            <input id="nbPin" value={customerPin} onChange={(e) => setCustomerPin(e.target.value.toUpperCase())} placeholder="e.g. P051234567C" className={input} />
+          </div>
+        )}
         <div>
           <label htmlFor="nbNote" className={label}>
             Note for the file (optional)
@@ -441,6 +471,60 @@ export default function DeskAddBooking({
           <input id="nbNote" value={staffNote} onChange={(e) => setStaffNote(e.target.value)} placeholder="e.g. Booked by phone" className={input} />
         </div>
       </div>
+
+    </>
+  );
+
+  return (
+    <section className="mb-[22px] rounded-xl border-2 border-[#171717] bg-white p-[22px]">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-[22px] font-bold tracking-[-0.02em]">Add a booking</h2>
+          <p className="mt-1 max-w-[720px] text-sm text-[#595959]">
+            For bookings taken by phone or in person. It uses the same checks and prices as the website and holds a free
+            vehicle of the chosen model. Email and mobile number are optional here.
+          </p>
+        </div>
+        <button type="button" onClick={onClose} className={btnLight}>
+          Close
+        </button>
+      </div>
+
+      <div className="mt-4">
+        <BookingKind idPrefix="nbIns" value={insurer} onChange={setInsurer} />
+      </div>
+      {insurer ? (
+        <div data-insurance-page className="mt-3.5 grid gap-3 rounded-xl border-2 border-[#1a56c4] bg-[#f4f8fe] p-3 sm:p-3.5">
+          <p className="text-[13px] text-[#0b3a8a]">
+            An insurance company&apos;s booking. The company pays after the car is taken, and the invoice is addressed to the
+            company. Fields marked * are needed; the rest can be left blank.
+          </p>
+          <InsuranceSection n={1} title="Insurance company">
+            <InsurerCompany idPrefix="nbIns" value={insurer} onChange={setInsurer} />
+          </InsuranceSection>
+          <InsuranceSection n={2} title="Their customer's vehicle (the claim)" note="The insured's own car, the one being repaired.">
+            <ClaimVehicle idPrefix="nbIns" value={insurer} onChange={setInsurer} />
+          </InsuranceSection>
+          <InsuranceSection n={3} title="Our vehicle">
+            {vehicleBlock}
+            {placesBlock}
+            {oohBlock}
+          </InsuranceSection>
+          <InsuranceSection n={4} title="Driver taking the car">
+            {customerBlock}
+          </InsuranceSection>
+          <InsuranceSection n={5} title="Authorised by the company">
+            <InsurerAuthorisation idPrefix="nbIns" value={insurer} onChange={setInsurer} />
+          </InsuranceSection>
+        </div>
+      ) : (
+        <>
+          {vehicleBlock}
+          {placesBlock}
+          {oohBlock}
+          {customerBlock}
+        </>
+      )}
 
       <div className="mt-3.5 flex flex-wrap gap-x-6 gap-y-2.5 text-sm">
         {model && model.addon > 0 && (

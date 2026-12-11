@@ -220,10 +220,15 @@ export default function HireDesk() {
   const T = num(today);
 
   const [ready, setReady] = useState<boolean | null>(null);
+  const [emailReset, setEmailReset] = useState(false);
   const [username, setUsername] = useState("");
   const [signedIn, setSignedIn] = useState("");
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState("");
+  const [authNotice, setAuthNotice] = useState("");
+  const [forgotMode, setForgotMode] = useState(false);
+  const [forgotEmail, setForgotEmail] = useState("");
+  const [forgotBusy, setForgotBusy] = useState(false);
   const [bookings, setBookings] = useState<StaffBooking[]>([]);
   const [fleet, setFleet] = useState<DeskVehicle[]>([]);
   const [licences, setLicences] = useState<LicenceOnFileRow[]>([]);
@@ -233,7 +238,7 @@ export default function HireDesk() {
   const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(true);
 
-  const [team, setTeam] = useState<{ username: string; role: string }[]>([]);
+  const [team, setTeam] = useState<{ username: string; role: string; email: string }[]>([]);
   const [memberRole, setMemberRole] = useState<"staff" | "askari">("staff");
   // "askari": the gate log only (GateLog). "staff": the whole desk.
   const [role, setRole] = useState("");
@@ -244,11 +249,19 @@ export default function HireDesk() {
   const [view, setView] = useState<SectionKey | "all">("calendar");
   const [menuOpen, setMenuOpen] = useState(false);
   const [memberName, setMemberName] = useState("");
+  const [memberEmail, setMemberEmail] = useState("");
   const [memberPassword, setMemberPassword] = useState("");
   const [memberPasswordAgain, setMemberPasswordAgain] = useState("");
+  const [resetName, setResetName] = useState("");
+  const [resetPassword, setResetPassword] = useState("");
+  const [resetPasswordAgain, setResetPasswordAgain] = useState("");
+  const [emailName, setEmailName] = useState("");
+  const [emailValue, setEmailValue] = useState("");
   const [teamError, setTeamError] = useState("");
   const [teamNotice, setTeamNotice] = useState("");
   const [addingMember, setAddingMember] = useState(false);
+  const [resettingPassword, setResettingPassword] = useState(false);
+  const [savingEmail, setSavingEmail] = useState(false);
   const [showTeam, setShowTeam] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
   const [editingId, setEditingId] = useState("");
@@ -300,6 +313,7 @@ export default function HireDesk() {
       return;
     }
     setReady(Boolean(body.ready));
+    setEmailReset(Boolean(body.emailReset));
     setRole(body.authenticated ? body.role || "staff" : "");
     setSignedIn(body.authenticated ? body.username : "");
     setLoading(false);
@@ -408,6 +422,7 @@ export default function HireDesk() {
   async function signIn(event: React.FormEvent) {
     event.preventDefault();
     setAuthError("");
+    setAuthNotice("");
     const response = await fetch("/api/hire/session", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -423,6 +438,28 @@ export default function HireDesk() {
     setSignedIn(body.username);
   }
 
+  async function requestReset(event: React.FormEvent) {
+    event.preventDefault();
+    setAuthError("");
+    setAuthNotice("");
+    setForgotBusy(true);
+    const response = await fetch("/api/hire/session/forgot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: forgotEmail }),
+    });
+    const body = await response.json();
+    setForgotBusy(false);
+    if (!response.ok) {
+      setAuthError(body.error || "The reset email could not be sent.");
+      return;
+    }
+    setAuthNotice(body.message || "If that email belongs to a hire desk account, a reset link has been sent.");
+    if (body.devLink) {
+      setAuthNotice((body.message || "Reset link ready for local testing:") + " " + body.devLink);
+    }
+  }
+
   async function signOut() {
     await fetch("/api/hire/session", { method: "DELETE" });
     setSignedIn("");
@@ -435,6 +472,12 @@ export default function HireDesk() {
     setTeam([]);
     setTeamNotice("");
     setTeamError("");
+    setResetName("");
+    setResetPassword("");
+    setResetPasswordAgain("");
+    setEmailName("");
+    setEmailValue("");
+    setMemberEmail("");
   }
 
   async function addMember(event: React.FormEvent) {
@@ -449,7 +492,7 @@ export default function HireDesk() {
     const response = await fetch("/api/hire/staff/team", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: memberName, password: memberPassword, role: memberRole }),
+      body: JSON.stringify({ username: memberName, password: memberPassword, role: memberRole, email: memberEmail }),
     });
     const body = await response.json();
     setAddingMember(false);
@@ -463,9 +506,65 @@ export default function HireDesk() {
     }
     setTeam(body.team || []);
     setMemberName("");
+    setMemberEmail("");
     setMemberPassword("");
     setMemberPasswordAgain("");
     setTeamNotice(body.username + " can now sign in on this page.");
+  }
+
+  async function saveMemberEmail(event: React.FormEvent) {
+    event.preventDefault();
+    setTeamError("");
+    setTeamNotice("");
+    setSavingEmail(true);
+    const response = await fetch("/api/hire/staff/team", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: emailName || signedIn, email: emailValue }),
+    });
+    const body = await response.json();
+    setSavingEmail(false);
+    if (response.status === 401) {
+      setSignedIn("");
+      return;
+    }
+    if (!response.ok) {
+      setTeamError(body.error || "That email could not be saved.");
+      return;
+    }
+    setTeam(body.team || []);
+    setEmailValue("");
+    setTeamNotice("Recovery email saved for " + body.username + ".");
+  }
+
+  async function setMemberPasswordForm(event: React.FormEvent) {
+    event.preventDefault();
+    setTeamError("");
+    setTeamNotice("");
+    if (resetPassword !== resetPasswordAgain) {
+      setTeamError("Type the same new password in both boxes.");
+      return;
+    }
+    setResettingPassword(true);
+    const response = await fetch("/api/hire/staff/team", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: resetName || signedIn, password: resetPassword }),
+    });
+    const body = await response.json();
+    setResettingPassword(false);
+    if (response.status === 401) {
+      setSignedIn("");
+      return;
+    }
+    if (!response.ok) {
+      setTeamError(body.error || "That password could not be updated.");
+      return;
+    }
+    setTeam(body.team || []);
+    setResetPassword("");
+    setResetPasswordAgain("");
+    setTeamNotice("Password updated for " + body.username + ". They can sign in with the new password.");
   }
 
   function needsDeliveryPrice(booking: StaffBooking) {
@@ -934,30 +1033,104 @@ export default function HireDesk() {
                 {authError || "Add HIRE_STAFF_USERNAME and HIRE_STAFF_PASSWORD in Vercel, then redeploy, before signing in."}
               </p>
             )}
-            <form onSubmit={signIn} className="mt-5 space-y-4">
-              <label className="block text-sm">
-                <span className="mb-1.5 block text-[13px] text-[#595959]">Username</span>
-                <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" className={input + " h-11"} />
-              </label>
-              <label className="block text-sm">
-                <span className="mb-1.5 block text-[13px] text-[#595959]">Password</span>
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  autoComplete="current-password"
-                  className={input + " h-11"}
-                />
-              </label>
-              {authError && ready !== false && (
-                <p className="text-sm font-bold text-[#a50e0e]" role="alert">
-                  {authError}
+            {!forgotMode ? (
+              <form onSubmit={signIn} className="mt-5 space-y-4">
+                <label className="block text-sm">
+                  <span className="mb-1.5 block text-[13px] text-[#595959]">Username</span>
+                  <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" className={input + " h-11"} />
+                </label>
+                <label className="block text-sm">
+                  <span className="mb-1.5 block text-[13px] text-[#595959]">Password</span>
+                  <input
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    autoComplete="current-password"
+                    className={input + " h-11"}
+                  />
+                </label>
+                {authError && ready !== false && (
+                  <p className="text-sm font-bold text-[#a50e0e]" role="alert">
+                    {authError}
+                  </p>
+                )}
+                {authNotice && (
+                  <p className="text-sm font-bold text-[#0d5a2a]" role="status">
+                    {authNotice}
+                  </p>
+                )}
+                <button type="submit" className={btnDark + " min-h-[44px] w-full uppercase tracking-[1px]"}>
+                  Sign in
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={requestReset} className="mt-5 space-y-4">
+                <p className="text-sm leading-relaxed text-[#3f3f3f]">
+                  Enter the email address on your hire desk account. We&apos;ll send a link to choose a new password.
                 </p>
-              )}
-              <button type="submit" className={btnDark + " min-h-[44px] w-full uppercase tracking-[1px]"}>
-                Sign in
-              </button>
-            </form>
+                <label className="block text-sm">
+                  <span className="mb-1.5 block text-[13px] text-[#595959]">Email</span>
+                  <input
+                    type="email"
+                    value={forgotEmail}
+                    onChange={(e) => setForgotEmail(e.target.value)}
+                    autoComplete="email"
+                    className={input + " h-11"}
+                  />
+                </label>
+                {authError && (
+                  <p className="text-sm font-bold text-[#a50e0e]" role="alert">
+                    {authError}
+                  </p>
+                )}
+                {authNotice && (
+                  <p className="break-all text-sm font-bold text-[#0d5a2a]" role="status">
+                    {authNotice}
+                  </p>
+                )}
+                <button type="submit" disabled={forgotBusy} className={btnDark + " min-h-[44px] w-full uppercase tracking-[1px]"}>
+                  {forgotBusy ? "Sending…" : "Send reset link"}
+                </button>
+              </form>
+            )}
+            {ready !== false && (
+              <div className="mt-4 space-y-2 text-[13px] leading-relaxed text-[#595959]">
+                {emailReset && (
+                  <p>
+                    {forgotMode ? (
+                      <button
+                        type="button"
+                        className="font-bold underline"
+                        onClick={() => {
+                          setForgotMode(false);
+                          setAuthError("");
+                          setAuthNotice("");
+                        }}
+                      >
+                        Back to sign in
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="font-bold underline"
+                        onClick={() => {
+                          setForgotMode(true);
+                          setAuthError("");
+                          setAuthNotice("");
+                        }}
+                      >
+                        Forgotten password?
+                      </button>
+                    )}{" "}
+                    We email a one-hour link to the address saved on your account.
+                  </p>
+                )}
+                <p>
+                  Admin lockout: set a new password in Vercel with HIRE_STAFF_FORCE_PASSWORD (see .env.example), redeploy
+                  once, sign in, then remove that setting and redeploy again.
+                </p>
+              </div>
+            )}
           </div>
         </main>
       </div>
@@ -1112,9 +1285,10 @@ export default function HireDesk() {
               <div>
                 <h2 className="text-[22px] font-bold tracking-[-0.02em]">Team</h2>
                 <p className="mt-1 text-sm text-[#595959]">
-                  Add a username for someone else. They sign in on this same page. Desk staff see the whole desk and can
-                  confirm payments. An Askari login only sees the gate log: the hire cars going out and coming back, to
-                  write down their mileage and fuel. It can't see prices, customers&apos; contact details or payments.
+                  Add a username and recovery email for someone else. They sign in on this same page. Desk staff see the
+                  whole desk and can confirm payments. An Askari login only sees the gate log: the hire cars going out
+                  and coming back, to write down their mileage and fuel. It can&apos;t see prices, customers&apos; contact
+                  details or payments. Staff with an email on file can reset a forgotten password from the sign-in page.
                 </p>
               </div>
               <button type="button" onClick={() => setShowTeam(false)} className={btnLight}>
@@ -1122,20 +1296,35 @@ export default function HireDesk() {
               </button>
             </div>
             {team.length > 0 && (
-              <ul className="mt-3 flex flex-wrap gap-2">
+              <ul className="mt-3 space-y-2">
                 {team.map((member) => (
-                  <li key={member.username} className="rounded-full border border-[#dadce0] px-3 py-1 text-sm">
-                    {member.username}
-                    {member.username === signedIn ? " (you)" : ""}
+                  <li key={member.username} className="rounded-lg border border-[#dadce0] px-3 py-2 text-sm">
+                    <span className="font-bold">
+                      {member.username}
+                      {member.username === signedIn ? " (you)" : ""}
+                    </span>
                     {member.role === "askari" && <span className="ml-1 font-bold text-[#174ea6]">· Askari, gate log only</span>}
+                    <span className="mt-0.5 block text-[13px] text-[#595959]">
+                      {member.email || "No recovery email yet — they can’t use Forgot password until one is saved."}
+                    </span>
                   </li>
                 ))}
               </ul>
             )}
-            <form onSubmit={addMember} className="mt-4 grid gap-3 sm:grid-cols-3">
+            <form onSubmit={addMember} className="mt-4 grid gap-3 sm:grid-cols-2">
               <label className="block text-sm">
                 <span className="mb-1.5 block text-[13px] text-[#595959]">Username</span>
                 <input value={memberName} onChange={(e) => setMemberName(e.target.value)} autoComplete="off" className={input} />
+              </label>
+              <label className="block text-sm">
+                <span className="mb-1.5 block text-[13px] text-[#595959]">Recovery email</span>
+                <input
+                  type="email"
+                  value={memberEmail}
+                  onChange={(e) => setMemberEmail(e.target.value)}
+                  autoComplete="off"
+                  className={input}
+                />
               </label>
               <label className="block text-sm">
                 <span className="mb-1.5 block text-[13px] text-[#595959]">Password</span>
@@ -1157,7 +1346,7 @@ export default function HireDesk() {
                   className={input}
                 />
               </label>
-              <fieldset className="sm:col-span-3">
+              <fieldset className="sm:col-span-2">
                 <legend className="mb-1.5 text-[13px] text-[#595959]">What they can see</legend>
                 <div className="flex flex-wrap gap-x-5 gap-y-1.5 text-sm">
                   <label className="flex items-center gap-2">
@@ -1170,21 +1359,108 @@ export default function HireDesk() {
                   </label>
                 </div>
               </fieldset>
-              <div className="sm:col-span-3">
+              <div className="sm:col-span-2">
                 <p className="text-[13px] text-[#595959]">
-                  3 to 40 characters: letters, numbers, dots, underscores, or hyphens. Password at least 8 characters.
+                  Username: 3 to 40 characters (letters, numbers, dots, underscores, or hyphens). Password at least 8
+                  characters. The email is used only for password recovery.
                 </p>
-                {teamError && (
-                  <p className="mt-2 text-sm font-bold text-[#a50e0e]" role="alert">
-                    {teamError}
-                  </p>
-                )}
-                {teamNotice && <p className="mt-2 text-sm font-bold text-[#0d5a2a]">{teamNotice}</p>}
                 <button type="submit" disabled={addingMember} className={btnDark + " mt-3"}>
                   {addingMember ? "Adding…" : "Add team member"}
                 </button>
               </div>
             </form>
+            <form onSubmit={saveMemberEmail} className="mt-8 grid gap-3 border-t border-[#dadce0] pt-6 sm:grid-cols-3">
+              <div className="sm:col-span-3">
+                <h3 className="text-base font-bold">Save recovery email</h3>
+                <p className="mt-1 text-sm text-[#595959]">
+                  Needed before someone can use Forgotten password on the sign-in page.
+                </p>
+              </div>
+              <label className="block text-sm">
+                <span className="mb-1.5 block text-[13px] text-[#595959]">Username</span>
+                <select value={emailName || signedIn} onChange={(e) => setEmailName(e.target.value)} className={input}>
+                  {(team.length ? team : [{ username: signedIn, role: "staff", email: "" }]).map((member) => (
+                    <option key={member.username} value={member.username}>
+                      {member.username}
+                      {member.username === signedIn ? " (you)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block text-sm sm:col-span-2">
+                <span className="mb-1.5 block text-[13px] text-[#595959]">Email</span>
+                <input
+                  type="email"
+                  value={emailValue}
+                  onChange={(e) => setEmailValue(e.target.value)}
+                  autoComplete="off"
+                  className={input}
+                />
+              </label>
+              <div className="sm:col-span-3">
+                <button type="submit" disabled={savingEmail} className={btnDark}>
+                  {savingEmail ? "Saving…" : "Save email"}
+                </button>
+              </div>
+            </form>
+            <form onSubmit={setMemberPasswordForm} className="mt-8 grid gap-3 border-t border-[#dadce0] pt-6 sm:grid-cols-3">
+              <div className="sm:col-span-3">
+                <h3 className="text-base font-bold">Set a new password</h3>
+                <p className="mt-1 text-sm text-[#595959]">
+                  For yourself or another username on the list. Their other signed-in devices will need to sign in again.
+                </p>
+              </div>
+              <label className="block text-sm">
+                <span className="mb-1.5 block text-[13px] text-[#595959]">Username</span>
+                <select
+                  value={resetName || signedIn}
+                  onChange={(e) => setResetName(e.target.value)}
+                  className={input}
+                >
+                  {(team.length ? team : [{ username: signedIn, role: "staff", email: "" }]).map((member) => (
+                    <option key={member.username} value={member.username}>
+                      {member.username}
+                      {member.username === signedIn ? " (you)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block text-sm">
+                <span className="mb-1.5 block text-[13px] text-[#595959]">New password</span>
+                <input
+                  type="password"
+                  value={resetPassword}
+                  onChange={(e) => setResetPassword(e.target.value)}
+                  autoComplete="new-password"
+                  className={input}
+                />
+              </label>
+              <label className="block text-sm">
+                <span className="mb-1.5 block text-[13px] text-[#595959]">New password again</span>
+                <input
+                  type="password"
+                  value={resetPasswordAgain}
+                  onChange={(e) => setResetPasswordAgain(e.target.value)}
+                  autoComplete="new-password"
+                  className={input}
+                />
+              </label>
+              <div className="sm:col-span-3">
+                <button type="submit" disabled={resettingPassword} className={btnDark}>
+                  {resettingPassword ? "Saving…" : "Save new password"}
+                </button>
+              </div>
+            </form>
+            {(teamError || teamNotice) && (
+              <div className="mt-4">
+                {teamError && (
+                  <p className="text-sm font-bold text-[#a50e0e]" role="alert">
+                    {teamError}
+                  </p>
+                )}
+                {teamNotice && <p className="text-sm font-bold text-[#0d5a2a]">{teamNotice}</p>}
+              </div>
+            )}
           </section>
         )}
 

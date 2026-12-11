@@ -1,6 +1,7 @@
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import { canSeePerformance } from "../../../../lib/access";
+import { staffMailConfigured } from "../../../../lib/mail";
 import {
   databaseConfigured,
   deskUserFromToken,
@@ -40,6 +41,7 @@ export async function GET() {
         username: staff?.username || "",
         role: staff?.role || "",
         performance: staff?.role === "staff" && canSeePerformance(staff.username),
+        emailReset: staffMailConfigured() || process.env.NODE_ENV !== "production",
       },
       { headers: { "Cache-Control": "no-store" } },
     );

@@ -42,6 +42,7 @@ import {
   ksh,
   deskDeliveryQuote,
 } from "./hire";
+import { staffForcePasswordEnabled } from "./staffPassword";
 
 const SESSION_DAYS = 14;
 const LOGIN_LIMIT = 8; // wrong passwords per username in 15 minutes before sign-in is paused
@@ -319,20 +320,61 @@ async function setup() {
     );
   }
 
-  const count = await db.query<{ n: number }>("SELECT COUNT(*)::int AS n FROM staff_users");
-  if (count.rows[0].n === 0) {
-    const username = String(process.env.HIRE_STAFF_USERNAME || "").trim().toLowerCase();
-    const password = String(process.env.HIRE_STAFF_PASSWORD || "");
-    if (!username || !password) {
-      console.error("Hire desk: HIRE_STAFF_USERNAME and HIRE_STAFF_PASSWORD are not set.");
-    } else if (password.length < 8 || !/^[a-z0-9._-]{3,40}$/.test(username)) {
-      console.error("Hire desk: staff username or password does not meet the rules. Password needs at least 8 characters.");
-    } else {
-      const { salt, hash } = hashPassword(password);
-      await db.query("INSERT INTO staff_users (username, password_hash, salt) VALUES ($1, $2, $3)", [username, hash, salt]);
-    }
-  }
+  await applyStaffEnvCredentials(db);
 }
+
+// First desk login, or a one-shot password reset when everyone is locked out.
+// HIRE_STAFF_FORCE_PASSWORD=1 updates (or creates) HIRE_STAFF_USERNAME with HIRE_STAFF_PASSWORD,
+// clears that person's sessions, then you remove the force flag from Vercel and redeploy.
+async function applyStaffEnvCredentials(db: Pool) {
+  const username = String(process.env.HIRE_STAFF_USERNAME || "").trim().toLowerCase();
+  const password = String(process.env.HIRE_STAFF_PASSWORD || "");
+  const forceReset = staffForcePasswordEnabled(process.env.HIRE_STAFF_FORCE_PASSWORD);
+  const count = await db.query<{ n: number }>("SELECT COUNT(*)::int AS n FROM staff_users");
+  const empty = count.rows[0].n === 0;
+
+  if (!empty && !forceReset) return;
+
+  if (!username || !password) {
+    console.error(
+      forceReset
+        ? "Hire desk: HIRE_STAFF_FORCE_PASSWORD is set, but HIRE_STAFF_USERNAME and HIRE_STAFF_PASSWORD are missing."
+        : "Hire desk: HIRE_STAFF_USERNAME and HIRE_STAFF_PASSWORD are not set.",
+    );
+    return;
+  }
+  if (password.length < 8 || !/^[a-z0-9._-]{3,40}$/.test(username)) {
+    console.error("Hire desk: staff username or password does not meet the rules. Password needs at least 8 characters.");
+    return;
+  }
+
+  const { salt, hash } = hashPassword(password);
+  if (empty) {
+    await db.query("INSERT INTO staff_users (username, password_hash, salt) VALUES ($1, $2, $3)", [username, hash, salt]);
+    return;
+  }
+
+  const updated = await db.query<{ id: number }>(
+    `UPDATE staff_users SET password_hash = $2, salt = $3 WHERE username = $1 RETURNING id`,
+    [username, hash, salt],
+  );
+  let staffId = updated.rows[0]?.id;
+  if (!staffId) {
+    const created = await db.query<{ id: number }>(
+      "INSERT INTO staff_users (username, password_hash, salt) VALUES ($1, $2, $3) RETURNING id",
+      [username, hash, salt],
+    );
+    staffId = created.rows[0].id;
+  }
+  await db.query("DELETE FROM staff_sessions WHERE staff_id = $1", [staffId]);
+  await db.query("DELETE FROM staff_login_failures WHERE username = $1", [username]);
+  console.error(
+    "Hire desk: password for " +
+      username +
+      " was reset from env. Remove HIRE_STAFF_FORCE_PASSWORD from Vercel and redeploy.",
+  );
+}
+
 
 export async function ensureReady() {
   if (!globalForPg.hireReady) {
@@ -2847,6 +2889,29 @@ export async function createStaff(username: string, password: string, roleRaw: u
     }
     throw error;
   }
+  return { username: name };
+}
+
+// Desk staff set a new password for an existing username (themselves or a teammate).
+// keepToken leaves the caller's current session open when they change their own password.
+export async function setStaffPassword(username: string, password: string, keepToken?: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const name = checkedStaffCredentials(username, password);
+  const { salt, hash } = hashPassword(password);
+  const updated = await db.query<{ id: number }>(
+    `UPDATE staff_users SET password_hash = $2, salt = $3 WHERE username = $1 RETURNING id`,
+    [name, hash, salt],
+  );
+  if (!updated.rows[0]) throw staffError("That username was not found.", 404);
+  const staffId = updated.rows[0].id;
+  if (keepToken) {
+    await db.query("DELETE FROM staff_sessions WHERE staff_id = $1 AND token_hash <> $2", [staffId, tokenHash(keepToken)]);
+  } else {
+    await db.query("DELETE FROM staff_sessions WHERE staff_id = $1", [staffId]);
+  }
+  await db.query("DELETE FROM staff_login_failures WHERE username = $1", [name]);
   return { username: name };
 }
 

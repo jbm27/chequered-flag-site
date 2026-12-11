@@ -246,9 +246,13 @@ export default function HireDesk() {
   const [memberName, setMemberName] = useState("");
   const [memberPassword, setMemberPassword] = useState("");
   const [memberPasswordAgain, setMemberPasswordAgain] = useState("");
+  const [resetName, setResetName] = useState("");
+  const [resetPassword, setResetPassword] = useState("");
+  const [resetPasswordAgain, setResetPasswordAgain] = useState("");
   const [teamError, setTeamError] = useState("");
   const [teamNotice, setTeamNotice] = useState("");
   const [addingMember, setAddingMember] = useState(false);
+  const [resettingPassword, setResettingPassword] = useState(false);
   const [showTeam, setShowTeam] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
   const [editingId, setEditingId] = useState("");
@@ -435,6 +439,9 @@ export default function HireDesk() {
     setTeam([]);
     setTeamNotice("");
     setTeamError("");
+    setResetName("");
+    setResetPassword("");
+    setResetPasswordAgain("");
   }
 
   async function addMember(event: React.FormEvent) {
@@ -466,6 +473,36 @@ export default function HireDesk() {
     setMemberPassword("");
     setMemberPasswordAgain("");
     setTeamNotice(body.username + " can now sign in on this page.");
+  }
+
+  async function setMemberPasswordForm(event: React.FormEvent) {
+    event.preventDefault();
+    setTeamError("");
+    setTeamNotice("");
+    if (resetPassword !== resetPasswordAgain) {
+      setTeamError("Type the same new password in both boxes.");
+      return;
+    }
+    setResettingPassword(true);
+    const response = await fetch("/api/hire/staff/team", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: resetName || signedIn, password: resetPassword }),
+    });
+    const body = await response.json();
+    setResettingPassword(false);
+    if (response.status === 401) {
+      setSignedIn("");
+      return;
+    }
+    if (!response.ok) {
+      setTeamError(body.error || "That password could not be updated.");
+      return;
+    }
+    setTeam(body.team || []);
+    setResetPassword("");
+    setResetPasswordAgain("");
+    setTeamNotice("Password updated for " + body.username + ". They can sign in with the new password.");
   }
 
   function needsDeliveryPrice(booking: StaffBooking) {
@@ -958,6 +995,13 @@ export default function HireDesk() {
                 Sign in
               </button>
             </form>
+            {ready !== false && (
+              <p className="mt-4 text-[13px] leading-relaxed text-[#595959]">
+                Forgotten password? Another desk user can set a new one under Team. If nobody can sign in, set a new
+                password in Vercel with HIRE_STAFF_FORCE_PASSWORD (see .env.example), redeploy once, sign in, then remove
+                that setting and redeploy again.
+              </p>
+            )}
           </div>
         </main>
       </div>
@@ -1114,7 +1158,8 @@ export default function HireDesk() {
                 <p className="mt-1 text-sm text-[#595959]">
                   Add a username for someone else. They sign in on this same page. Desk staff see the whole desk and can
                   confirm payments. An Askari login only sees the gate log: the hire cars going out and coming back, to
-                  write down their mileage and fuel. It can't see prices, customers&apos; contact details or payments.
+                  write down their mileage and fuel. It can&apos;t see prices, customers&apos; contact details or payments. You
+                  can also set a new password here if someone has forgotten theirs.
                 </p>
               </div>
               <button type="button" onClick={() => setShowTeam(false)} className={btnLight}>
@@ -1174,17 +1219,69 @@ export default function HireDesk() {
                 <p className="text-[13px] text-[#595959]">
                   3 to 40 characters: letters, numbers, dots, underscores, or hyphens. Password at least 8 characters.
                 </p>
-                {teamError && (
-                  <p className="mt-2 text-sm font-bold text-[#a50e0e]" role="alert">
-                    {teamError}
-                  </p>
-                )}
-                {teamNotice && <p className="mt-2 text-sm font-bold text-[#0d5a2a]">{teamNotice}</p>}
                 <button type="submit" disabled={addingMember} className={btnDark + " mt-3"}>
                   {addingMember ? "Adding…" : "Add team member"}
                 </button>
               </div>
             </form>
+            <form onSubmit={setMemberPasswordForm} className="mt-8 grid gap-3 border-t border-[#dadce0] pt-6 sm:grid-cols-3">
+              <div className="sm:col-span-3">
+                <h3 className="text-base font-bold">Set a new password</h3>
+                <p className="mt-1 text-sm text-[#595959]">
+                  For yourself or another username on the list. Their other signed-in devices will need to sign in again.
+                </p>
+              </div>
+              <label className="block text-sm">
+                <span className="mb-1.5 block text-[13px] text-[#595959]">Username</span>
+                <select
+                  value={resetName || signedIn}
+                  onChange={(e) => setResetName(e.target.value)}
+                  className={input}
+                >
+                  {(team.length ? team : [{ username: signedIn, role: "staff" }]).map((member) => (
+                    <option key={member.username} value={member.username}>
+                      {member.username}
+                      {member.username === signedIn ? " (you)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block text-sm">
+                <span className="mb-1.5 block text-[13px] text-[#595959]">New password</span>
+                <input
+                  type="password"
+                  value={resetPassword}
+                  onChange={(e) => setResetPassword(e.target.value)}
+                  autoComplete="new-password"
+                  className={input}
+                />
+              </label>
+              <label className="block text-sm">
+                <span className="mb-1.5 block text-[13px] text-[#595959]">New password again</span>
+                <input
+                  type="password"
+                  value={resetPasswordAgain}
+                  onChange={(e) => setResetPasswordAgain(e.target.value)}
+                  autoComplete="new-password"
+                  className={input}
+                />
+              </label>
+              <div className="sm:col-span-3">
+                <button type="submit" disabled={resettingPassword} className={btnDark}>
+                  {resettingPassword ? "Saving…" : "Save new password"}
+                </button>
+              </div>
+            </form>
+            {(teamError || teamNotice) && (
+              <div className="mt-4">
+                {teamError && (
+                  <p className="text-sm font-bold text-[#a50e0e]" role="alert">
+                    {teamError}
+                  </p>
+                )}
+                {teamNotice && <p className="text-sm font-bold text-[#0d5a2a]">{teamNotice}</p>}
+              </div>
+            )}
           </section>
         )}
 

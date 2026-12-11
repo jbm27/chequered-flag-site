@@ -6,6 +6,7 @@ import {
   httpStatus,
   listStaff,
   publicError,
+  setStaffEmail,
   setStaffPassword,
   staffFromToken,
 } from "../../../../../lib/db";
@@ -43,7 +44,7 @@ export async function POST(request: Request) {
   if (!databaseConfigured()) {
     return NextResponse.json({ error: "Bookings are not connected yet." }, { status: 503 });
   }
-  let body: { username?: string; password?: string; role?: string };
+  let body: { username?: string; password?: string; role?: string; email?: string };
   try {
     body = await request.json();
   } catch {
@@ -51,7 +52,7 @@ export async function POST(request: Request) {
   }
   try {
     await requireStaff();
-    const member = await createStaff(String(body.username || ""), String(body.password || ""), body.role);
+    const member = await createStaff(String(body.username || ""), String(body.password || ""), body.role, body.email);
     const team = await listStaff();
     return NextResponse.json({ username: member.username, team }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
@@ -59,24 +60,37 @@ export async function POST(request: Request) {
   }
 }
 
-// Set a new password for an existing team member (including yourself).
+// Set a new password and/or recovery email for an existing team member.
 export async function PATCH(request: Request) {
   if (!databaseConfigured()) {
     return NextResponse.json({ error: "Bookings are not connected yet." }, { status: 503 });
   }
-  let body: { username?: string; password?: string };
+  let body: { username?: string; password?: string; email?: string };
   try {
     body = await request.json();
   } catch {
-    return NextResponse.json({ error: "The new password could not be read." }, { status: 400 });
+    return NextResponse.json({ error: "The update could not be read." }, { status: 400 });
   }
   try {
     const staff = await requireStaff();
     const username = String(body.username || "");
-    const keepToken = username.trim().toLowerCase() === staff.username ? staff.token : undefined;
-    const member = await setStaffPassword(username, String(body.password || ""), keepToken);
+    const hasPassword = body.password !== undefined && String(body.password) !== "";
+    const hasEmail = body.email !== undefined && String(body.email).trim() !== "";
+    if (!hasPassword && !hasEmail) {
+      return NextResponse.json({ error: "Enter a new password or a recovery email." }, { status: 400 });
+    }
+    let memberUsername = username.trim().toLowerCase();
+    if (hasPassword) {
+      const keepToken = username.trim().toLowerCase() === staff.username ? staff.token : undefined;
+      const member = await setStaffPassword(username, String(body.password || ""), keepToken);
+      memberUsername = member.username;
+    }
+    if (hasEmail) {
+      const member = await setStaffEmail(memberUsername || username, body.email);
+      memberUsername = member.username;
+    }
     const team = await listStaff();
-    return NextResponse.json({ username: member.username, team }, { headers: { "Cache-Control": "no-store" } });
+    return NextResponse.json({ username: memberUsername, team }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     return NextResponse.json({ error: publicError(error) }, { status: httpStatus(error) });
   }

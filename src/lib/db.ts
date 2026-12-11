@@ -43,11 +43,16 @@ import {
   deskDeliveryQuote,
 } from "./hire";
 import { staffForcePasswordEnabled } from "./staffPassword";
+import { sendStaffEmail, staffMailConfigured } from "./mail";
 
 const SESSION_DAYS = 14;
 const LOGIN_LIMIT = 8; // wrong passwords per username in 15 minutes before sign-in is paused
+const RESET_LIMIT = 5; // reset emails per address in an hour
+const RESET_HOURS = 1; // how long a reset link stays valid
 const SETUP_MESSAGE =
   "Staff sign-in is not ready. In the Vercel project, add HIRE_STAFF_USERNAME and HIRE_STAFF_PASSWORD (at least 8 characters) for Production, Preview, and Development, then redeploy.";
+const RESET_SENT_MESSAGE =
+  "If that email belongs to a hire desk account, a reset link has been sent. Check your inbox (and spam). The link works for one hour.";
 
 type Busy = { vehicleId: string; pickup: string; returnOn: string };
 
@@ -205,6 +210,22 @@ async function setup() {
     -- Desk logins have a role (Homer, 2 Dec 2026): 'staff' (the whole hire desk) or 'askari' (the gate log only:
     -- mileage and fuel when hire cars go out and come back). Every desk feature refuses an askari login.
     ALTER TABLE staff_users ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'staff';
+    -- Email for password-reset links (Homer, Dec 2026). Empty until set on Team; unique when present.
+    ALTER TABLE staff_users ADD COLUMN IF NOT EXISTS email text NOT NULL DEFAULT '';
+    CREATE UNIQUE INDEX IF NOT EXISTS staff_users_email_unique ON staff_users (lower(email)) WHERE email <> '';
+    CREATE TABLE IF NOT EXISTS staff_password_resets (
+      token_hash text PRIMARY KEY,
+      staff_id integer NOT NULL REFERENCES staff_users(id) ON DELETE CASCADE,
+      expires_at timestamptz NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS staff_password_resets_staff_idx ON staff_password_resets (staff_id);
+    -- Rate-limit forgot-password emails (see requestStaffPasswordReset).
+    CREATE TABLE IF NOT EXISTS staff_reset_requests (
+      email text NOT NULL,
+      at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS staff_reset_requests_idx ON staff_reset_requests (email, at);
     -- Who set the price by hand on the desk (Edit → Price). '' means the standard price (days × daily rate).
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS price_set_by text NOT NULL DEFAULT '';
     CREATE INDEX IF NOT EXISTS bookings_vehicle_status_idx ON bookings (vehicle_id, status);
@@ -2864,32 +2885,56 @@ function checkedStaffCredentials(username: string, password: string) {
   return name;
 }
 
+function checkedStaffEmail(emailRaw: unknown) {
+  const email = String(emailRaw || "")
+    .trim()
+    .toLowerCase();
+  if (!email || email.length > 160 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw staffError("Enter a valid email address for password recovery.", 400);
+  }
+  return email;
+}
+
 export async function listStaff() {
   await ensureReady();
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
-  const result = await db.query<{ username: string; role: string }>("SELECT username, role FROM staff_users ORDER BY username");
-  return result.rows.map((row) => ({ username: row.username, role: row.role === "askari" ? "askari" : "staff" }));
+  const result = await db.query<{ username: string; role: string; email: string }>(
+    "SELECT username, role, email FROM staff_users ORDER BY username",
+  );
+  return result.rows.map((row) => ({
+    username: row.username,
+    role: row.role === "askari" ? "askari" : "staff",
+    email: String(row.email || ""),
+  }));
 }
 
-export async function createStaff(username: string, password: string, roleRaw: unknown = "staff") {
+export async function createStaff(username: string, password: string, roleRaw: unknown = "staff", emailRaw: unknown = "") {
   await ensureReady();
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
   const name = checkedStaffCredentials(username, password);
+  const email = checkedStaffEmail(emailRaw);
   const role = roleRaw === "askari" ? "askari" : "staff";
   const { salt, hash } = hashPassword(password);
   try {
-    await db.query("INSERT INTO staff_users (username, password_hash, salt, role) VALUES ($1, $2, $3, $4)", [name, hash, salt, role]);
+    await db.query("INSERT INTO staff_users (username, password_hash, salt, role, email) VALUES ($1, $2, $3, $4, $5)", [
+      name,
+      hash,
+      salt,
+      role,
+      email,
+    ]);
   } catch (error) {
     if ((error as { code?: string }).code === "23505") {
-      const taken = new Error("That username is already in use.");
+      const detail = String((error as { detail?: string }).detail || "");
+      const taken = new Error(detail.toLowerCase().includes("email") ? "That email is already on another account." : "That username is already in use.");
       (taken as Error & { status?: number }).status = 409;
       throw taken;
     }
     throw error;
   }
-  return { username: name };
+  return { username: name, email };
 }
 
 // Desk staff set a new password for an existing username (themselves or a teammate).
@@ -2912,7 +2957,145 @@ export async function setStaffPassword(username: string, password: string, keepT
     await db.query("DELETE FROM staff_sessions WHERE staff_id = $1", [staffId]);
   }
   await db.query("DELETE FROM staff_login_failures WHERE username = $1", [name]);
+  await db.query("DELETE FROM staff_password_resets WHERE staff_id = $1", [staffId]);
   return { username: name };
+}
+
+export async function setStaffEmail(username: string, emailRaw: unknown) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const name = username.trim().toLowerCase();
+  if (!/^[a-z0-9._-]{3,40}$/.test(name)) throw staffError("That username was not found.", 404);
+  const email = checkedStaffEmail(emailRaw);
+  try {
+    const updated = await db.query<{ username: string }>(
+      `UPDATE staff_users SET email = $2 WHERE username = $1 RETURNING username`,
+      [name, email],
+    );
+    if (!updated.rows[0]) throw staffError("That username was not found.", 404);
+  } catch (error) {
+    if ((error as { code?: string }).code === "23505") {
+      throw staffError("That email is already on another account.", 409);
+    }
+    throw error;
+  }
+  return { username: name, email };
+}
+
+// Forgot password: email a one-hour link. Always the same reply when mail is configured, so addresses can't be probed.
+export async function requestStaffPasswordReset(emailRaw: unknown, origin: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!staffMailConfigured() && process.env.NODE_ENV === "production") {
+    throw staffError(
+      "Email recovery is not set up yet. Add RESEND_API_KEY in Vercel, or ask a desk user to set a new password under Team.",
+      503,
+    );
+  }
+  const email = String(emailRaw || "")
+    .trim()
+    .toLowerCase()
+    .slice(0, 160);
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw staffError("Enter the email address on your hire desk account.", 400);
+  }
+  if (!origin) {
+    throw staffError("The reset link could not be built. Try again from the hire desk sign-in page.", 400);
+  }
+
+  await db.query(`DELETE FROM staff_reset_requests WHERE at < now() - interval '1 day'`);
+  const recent = await db.query<{ n: number }>(
+    `SELECT COUNT(*)::int AS n FROM staff_reset_requests WHERE email = $1 AND at > now() - interval '1 hour'`,
+    [email],
+  );
+  if (recent.rows[0].n >= RESET_LIMIT) {
+    throw staffError("Too many reset emails. Please wait an hour and try again.", 429);
+  }
+  await db.query(`INSERT INTO staff_reset_requests (email) VALUES ($1)`, [email]);
+
+  const found = await db.query<{ id: number; username: string }>(
+    `SELECT id, username FROM staff_users WHERE lower(email) = $1`,
+    [email],
+  );
+  const row = found.rows[0];
+  if (!row) {
+    return { message: RESET_SENT_MESSAGE };
+  }
+
+  const token = crypto.randomBytes(32).toString("hex");
+  const expires = new Date(Date.now() + RESET_HOURS * 3600000);
+  await db.query(`DELETE FROM staff_password_resets WHERE staff_id = $1 OR expires_at < now()`, [row.id]);
+  await db.query(`INSERT INTO staff_password_resets (token_hash, staff_id, expires_at) VALUES ($1, $2, $3)`, [
+    tokenHash(token),
+    row.id,
+    expires.toISOString(),
+  ]);
+
+  const link = origin.replace(/\/$/, "") + "/manage/reset?token=" + token;
+  const mail = await sendStaffEmail({
+    to: email,
+    subject: "Reset your Chequered Flag hire desk password",
+    text:
+      "Hello " +
+      row.username +
+      ",\n\n" +
+      "Use this link to choose a new hire desk password. It works for one hour and only once:\n\n" +
+      link +
+      "\n\n" +
+      "If you did not ask for this, you can ignore this email.\n\n" +
+      "The Chequered Flag hire desk",
+  });
+
+  return {
+    message: RESET_SENT_MESSAGE,
+    // Local/dev only: when Resend is not configured the link is logged and returned so we can test the page.
+    ...(mail.logged && process.env.NODE_ENV !== "production" ? { devLink: link } : {}),
+  };
+}
+
+export async function passwordResetTokenOk(token: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const raw = String(token || "").trim();
+  if (!/^[a-f0-9]{64}$/i.test(raw)) return false;
+  const found = await db.query<{ n: number }>(
+    `SELECT COUNT(*)::int AS n FROM staff_password_resets WHERE token_hash = $1 AND expires_at > now()`,
+    [tokenHash(raw)],
+  );
+  return found.rows[0].n > 0;
+}
+
+export async function resetStaffPasswordWithToken(tokenRaw: unknown, password: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const token = String(tokenRaw || "").trim();
+  if (!/^[a-f0-9]{64}$/i.test(token)) {
+    throw staffError("That reset link is not valid. Request a new one from the sign-in page.", 400);
+  }
+  if (password.length < 8 || password.length > 200) {
+    throw staffError("Use a password of 8 to 200 characters.", 400);
+  }
+  const { salt, hash } = hashPassword(password);
+  const found = await db.query<{ staff_id: number; username: string }>(
+    `SELECT r.staff_id, u.username
+     FROM staff_password_resets r
+     JOIN staff_users u ON u.id = r.staff_id
+     WHERE r.token_hash = $1 AND r.expires_at > now()`,
+    [tokenHash(token)],
+  );
+  const row = found.rows[0];
+  if (!row) {
+    throw staffError("That reset link has expired or was already used. Request a new one from the sign-in page.", 400);
+  }
+  await db.query(`UPDATE staff_users SET password_hash = $2, salt = $3 WHERE id = $1`, [row.staff_id, hash, salt]);
+  await db.query(`DELETE FROM staff_password_resets WHERE staff_id = $1`, [row.staff_id]);
+  await db.query(`DELETE FROM staff_sessions WHERE staff_id = $1`, [row.staff_id]);
+  await db.query(`DELETE FROM staff_login_failures WHERE username = $1`, [row.username]);
+  return { username: row.username };
 }
 
 export async function loginStaff(username: string, password: string) {

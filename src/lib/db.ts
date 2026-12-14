@@ -278,10 +278,17 @@ async function setup() {
       RETURN NEW;
     END;
     $fn$ LANGUAGE plpgsql;
-    DROP TRIGGER IF EXISTS bookings_sync_extra_status ON bookings;
-    CREATE TRIGGER bookings_sync_extra_status AFTER UPDATE OF status ON bookings
-      FOR EACH ROW WHEN (NEW.parent_id IS NULL AND NEW.status IS DISTINCT FROM OLD.status)
-      EXECUTE FUNCTION bookings_sync_extra_status();
+    -- Made once (dropping and making it again on every server start briefly locked the bookings table). If the
+    -- trigger's WHEN or timing ever changes, drop it here first; the function above is always brought up to date.
+    DO $tg$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'bookings_sync_extra_status' AND tgrelid = 'bookings'::regclass) THEN
+        CREATE TRIGGER bookings_sync_extra_status AFTER UPDATE OF status ON bookings
+          FOR EACH ROW WHEN (NEW.parent_id IS NULL AND NEW.status IS DISTINCT FROM OLD.status)
+          EXECUTE FUNCTION bookings_sync_extra_status();
+      END IF;
+    END
+    $tg$;
     -- A company's KRA PIN on an ordinary (non-insurance) booking, printed on its invoice (Homer, 10 Dec 2026).
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS customer_pin text NOT NULL DEFAULT '';
     -- Regular customers and companies (Homer, 10 Dec 2026): uploaded from the company list spreadsheet and saved
@@ -359,6 +366,10 @@ async function setup() {
     -- One per email. Reused at checkout when the email and mobile number both match, for LICENCE_ON_FILE_MONTHS.
     -- The Booking Schedule the customer agreed to (revised hire agreement, clause 14.1). Older bookings have none.
     ALTER TABLE booking_documents ADD COLUMN IF NOT EXISTS schedule jsonb;
+    -- Whether the first driver's licence was reused from file, kept beside the photos so the desk's bookings list
+    -- doesn't read every licence photo to show its tag (Homer, 14 Dec 2026). Filled in once for older rows.
+    ALTER TABLE booking_documents ADD COLUMN IF NOT EXISTS from_file boolean;
+    UPDATE booking_documents SET from_file = COALESCE(drivers->0->>'fromFile' = 'true', false) WHERE from_file IS NULL;
     CREATE TABLE IF NOT EXISTS customer_licences (
       email text PRIMARY KEY,
       phone_key text NOT NULL,
@@ -446,10 +457,13 @@ async function setup() {
   // The fleet in use: the list in lib/fleet.ts with the desk's additions and removals (before the vehicles sync).
   await loadFleetChanges(db);
 
-  for (const vehicle of FLEET) {
+  // Every vehicle in one query (one at a time was 31 trips to the database on every server start).
+  {
     await db.query(
       `INSERT INTO vehicles (id, model, plate, category, seats, daily_rate, addon, active)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, true)
+       SELECT id, model, plate, category, seats, daily_rate, addon, true
+       FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::int[], $6::int[], $7::int[])
+            AS v(id, model, plate, category, seats, daily_rate, addon)
        ON CONFLICT (id) DO UPDATE SET
          model = EXCLUDED.model,
          plate = EXCLUDED.plate,
@@ -458,7 +472,15 @@ async function setup() {
          daily_rate = EXCLUDED.daily_rate,
          addon = EXCLUDED.addon,
          active = true`,
-      [vehicle.id, vehicle.model, vehicle.plate, vehicle.category, vehicle.seats, vehicle.rate, vehicle.addon],
+      [
+        FLEET.map((v) => v.id),
+        FLEET.map((v) => v.model),
+        FLEET.map((v) => v.plate),
+        FLEET.map((v) => v.category),
+        FLEET.map((v) => v.seats),
+        FLEET.map((v) => v.rate),
+        FLEET.map((v) => v.addon),
+      ],
     );
   }
   await db.query(`UPDATE vehicles SET active = false WHERE NOT (id = ANY($1::text[]))`, [FLEET.map((vehicle) => vehicle.id)]);
@@ -467,15 +489,12 @@ async function setup() {
   await db.query(`UPDATE bookings SET model_name = $1 WHERE model_name = ANY($2::text[])`, [SALOON_MODEL, SALOON_MAKES]);
 
   // First run only: start each vehicle record from the fleet list. Existing records are never overwritten.
-  for (const vehicle of FLEET) {
-    const start = VEHICLE_RECORDS[vehicle.id];
-    await db.query(
-      `INSERT INTO vehicle_records (vehicle_id, year, odometer_km, updated_by)
-       VALUES ($1, $2, $3, 'fleet list')
-       ON CONFLICT (vehicle_id) DO NOTHING`,
-      [vehicle.id, start?.year ?? null, start?.km ?? null],
-    );
-  }
+  await db.query(
+    `INSERT INTO vehicle_records (vehicle_id, year, odometer_km, updated_by)
+     SELECT id, year, km, 'fleet list' FROM unnest($1::text[], $2::int[], $3::int[]) AS r(id, year, km)
+     ON CONFLICT (vehicle_id) DO NOTHING`,
+    [FLEET.map((v) => v.id), FLEET.map((v) => VEHICLE_RECORDS[v.id]?.year ?? null), FLEET.map((v) => VEHICLE_RECORDS[v.id]?.km ?? null)],
+  );
 
   const count = await db.query<{ n: number }>("SELECT COUNT(*)::int AS n FROM staff_users");
   if (count.rows[0].n === 0) {
@@ -1253,8 +1272,8 @@ async function createBookingInner(raw: Partial<BookingInput>, opts?: CreateOptio
     const proforma = await assignProformaNumber(client, bookingId);
     if (opts?.documents) {
       await client.query(
-        `INSERT INTO booking_documents (booking_id, drivers, signature, agreement_version, schedule)
-         VALUES ($1, $2::jsonb, $3::jsonb, $4, $5::jsonb)`,
+        `INSERT INTO booking_documents (booking_id, drivers, signature, agreement_version, schedule, from_file)
+         VALUES ($1, $2::jsonb, $3::jsonb, $4, $5::jsonb, COALESCE($2::jsonb->0->>'fromFile' = 'true', false))`,
         [
           bookingId,
           JSON.stringify(opts.documents.drivers),
@@ -1464,7 +1483,8 @@ export async function listBookings() {
             invoice_version, invoice_revised_on::text, ${INVOICE_REVISIONS_SQL},
             EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation,
             EXISTS (SELECT 1 FROM booking_documents d WHERE d.booking_id = bookings.id) AS has_documents,
-            COALESCE((SELECT d.drivers->0->>'fromFile' = 'true' FROM booking_documents d WHERE d.booking_id = bookings.id), false)
+            -- from_file, not the photos: reading drivers here read every licence photo on each load.
+            COALESCE((SELECT COALESCE(d.from_file, d.drivers->0->>'fromFile' = 'true') FROM booking_documents d WHERE d.booking_id = bookings.id), false)
               AS licence_on_file
      FROM bookings
      -- Every booking still current or upcoming (so one made months ahead never drops off the desk),
@@ -3363,11 +3383,11 @@ export async function saveDeskDrivers(id: string, raw: { drivers?: unknown }, by
       return { ...old, name, phone };
     });
     if (existing.rows[0]) {
-      await client.query(`UPDATE booking_documents SET drivers = $2::jsonb WHERE booking_id = $1`, [id, JSON.stringify(drivers)]);
+      await client.query(`UPDATE booking_documents SET drivers = $2::jsonb, from_file = COALESCE($2::jsonb->0->>'fromFile' = 'true', false) WHERE booking_id = $1`, [id, JSON.stringify(drivers)]);
     } else {
       await client.query(
-        `INSERT INTO booking_documents (booking_id, drivers, signature, agreement_version, schedule)
-         VALUES ($1, $2::jsonb, $3::jsonb, '', NULL)`,
+        `INSERT INTO booking_documents (booking_id, drivers, signature, agreement_version, schedule, from_file)
+         VALUES ($1, $2::jsonb, $3::jsonb, '', NULL, COALESCE($2::jsonb->0->>'fromFile' = 'true', false))`,
         [id, JSON.stringify(drivers), JSON.stringify({ kind: "none", name: by.slice(0, 60) })],
       );
     }

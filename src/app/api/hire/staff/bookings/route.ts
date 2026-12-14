@@ -7,6 +7,7 @@ import {
   listBookings,
   listLicencesOnFile,
   listVehicleRecords,
+  listWorkshopStatus,
   publicError,
   staffFromToken,
   updateBooking,
@@ -35,6 +36,7 @@ export async function GET() {
     await requireStaff();
     const bookings = await listBookings();
     const records = await listVehicleRecords();
+    const workshop = await listWorkshopStatus();
     const licences = await listLicencesOnFile();
     const fleet = FLEET.map((vehicle) => ({
       id: vehicle.id,
@@ -52,6 +54,7 @@ export async function GET() {
       notes: records[vehicle.id]?.notes ?? "",
       updatedAt: records[vehicle.id]?.updatedAt ?? "",
       updatedBy: records[vehicle.id]?.updatedBy ?? "",
+      workshop: workshop[vehicle.id] ?? null, // from the workshop app: in the workshop now, and its odometer reading
     }));
     return NextResponse.json({ bookings, fleet, licences }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {

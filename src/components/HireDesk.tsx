@@ -51,6 +51,14 @@ export type DeskVehicle = {
   notes?: string;
   updatedAt?: string; // when the record was last saved (ISO)
   updatedBy?: string;
+  // From the workshop app: a job card that is not completed keeps the car off hire.
+  workshop?: {
+    inWorkshop: boolean;
+    jobs: { jobNumber: string | null; status: string | null; since: string | null; dueDate: string | null }[];
+    odometerKm: number | null;
+    odometerAt: string | null;
+    odometerSource: string;
+  } | null;
 };
 
 type Chip = { label: string; bg: string; fg: string; bd: string };
@@ -2496,9 +2504,22 @@ export default function HireDesk() {
               <div className="grid gap-2.5 [grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr))]">
                 {vehCards.map(({ vehicle, now, next }) => {
                   const isOpen = Boolean(vehOpen[vehicle.id]);
-                  const status: Chip = now
-                    ? { label: "On hire now", bg: "#e8f0fe", fg: "#174ea6", bd: "#aecbfa" }
-                    : { label: "Free today", bg: "#ceead6", fg: "#0d5a2a", bd: "#81c995" };
+                  const inShop = vehicle.workshop?.inWorkshop ? vehicle.workshop : null;
+                  const status: Chip = inShop
+                    ? { label: "In workshop", bg: "#fff4e5", fg: "#8a4b00", bd: "#f5b971" }
+                    : now
+                      ? { label: "On hire now", bg: "#e8f0fe", fg: "#174ea6", bd: "#aecbfa" }
+                      : { label: "Free today", bg: "#ceead6", fg: "#0d5a2a", bd: "#81c995" };
+                  const shopJobs = (inShop?.jobs || [])
+                    .map((j) => (j.jobNumber || "job") + (j.since ? " since " + short(j.since.slice(0, 10)) : ""))
+                    .join(", ");
+                  // A hire already booked on this car while it is in the workshop: staff must move it.
+                  const clash = inShop && next ? next : null;
+                  const fromWorkshop =
+                    vehicle.workshop?.odometerKm && vehicle.km && vehicle.workshop.odometerKm === vehicle.km
+                      ? "from the workshop (" + (vehicle.workshop.odometerSource || "reading") +
+                        (vehicle.workshop.odometerAt ? ", " + short(vehicle.workshop.odometerAt.slice(0, 10)) : "") + ")"
+                      : "";
                   const [make, ...rest] = (vehicle.make || vehicle.model).split(" ");
                   const back = backFromHire.get(vehicle.id);
                   const backNote = back
@@ -2534,6 +2555,11 @@ export default function HireDesk() {
                               <ChipView chip={{ label: "Back from hire: update record", bg: "#fce8e6", fg: "#a50e0e", bd: "#f1a9a3" }} />
                             </span>
                           )}
+                          {clash && (
+                            <span className="mt-1 block">
+                              <ChipView chip={{ label: "Booked while in workshop: change the car", bg: "#fce8e6", fg: "#a50e0e", bd: "#f1a9a3" }} />
+                            </span>
+                          )}
                         </span>
                         <span className="flex flex-none items-center gap-2">
                           <ChipView chip={status} />
@@ -2559,6 +2585,13 @@ export default function HireDesk() {
                           {back && (
                             <p className="rounded-md border border-[#f1a9a3] bg-[#fce8e6] px-3 py-2 text-[13px] text-[#a50e0e]">{backNote}</p>
                           )}
+                          {inShop && (
+                            <p className="rounded-md border border-[#f5b971] bg-[#fff4e5] px-3 py-2 text-[13px] text-[#8a4b00]">
+                              In the workshop{shopJobs ? " (" + shopJobs + ")" : ""}. It can&apos;t be hired until the job card is completed in the
+                              workshop app.
+                              {clash ? " " + clash.customerName + "'s hire on " + short(clash.pickup) + " is on this car: change the vehicle." : ""}
+                            </p>
+                          )}
                           <Row label="Make">{make}</Row>
                           <Row label="Model">{rest.join(" ")}</Row>
                           <Row label="Number plate">
@@ -2572,7 +2605,10 @@ export default function HireDesk() {
                           <Row label="Year">
                             {vehicle.year ? vehicle.year + " (" + plural(thisYear - vehicle.year, "year") + " old)" : "Not entered"}
                           </Row>
-                          <Row label="Odometer">{vehicle.km ? vehicle.km.toLocaleString("en-US") + " km" : "Not entered"}</Row>
+                          <Row label="Odometer">
+                            {vehicle.km ? vehicle.km.toLocaleString("en-US") + " km" : "Not entered"}
+                            {fromWorkshop ? <span className="text-[#595959]"> · {fromWorkshop}</span> : null}
+                          </Row>
                           <Row label="Daily rate">{vehicle.rate ? ksh(vehicle.rate) : "—"}</Row>
                           <Row label="Collision damage waiver">{vehicle.addon ? ksh(vehicle.addon) + " a day" : "—"}</Row>
                           <Row label="Now">

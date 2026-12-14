@@ -3,8 +3,9 @@
 
 import { FLEET } from "./fleet";
 
-const WORKSHOP_MAINTENANCE_URL =
-  "https://workshopmanagementproductiona8e5.up.railway.app/api/fleet/maintenance";
+import { workshopApiBase } from "./workshopStatus";
+
+const WORKSHOP_MAINTENANCE_URL = workshopApiBase() + "/api/fleet/maintenance";
 const CACHE_MS = 5 * 60 * 1000;
 const TIMEOUT_MS = 8000;
 

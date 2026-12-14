@@ -19,6 +19,7 @@ import { VEHICLE_RECORDS } from "./vehicleRecords";
 import { FUEL_LEVELS, type GateItem, type VehicleJob } from "./vehicleJobs";
 import type { CalendarBooking } from "./ics";
 import { canUseCalendarLink } from "./access";
+import { fetchWorkshopStatus, plateKey as workshopPlateKey, type WorkshopJobCard } from "./workshopStatus";
 import { contractEmailReady, sendContractEmail, siteUrl } from "./notify";
 import {
   addDays,
@@ -424,6 +425,17 @@ async function setup() {
       PRIMARY KEY (booking_id, vehicle_id)
     );
     CREATE INDEX IF NOT EXISTS vehicle_job_logs_vehicle_idx ON vehicle_job_logs (vehicle_id);
+    -- From the workshop app (every few minutes): a hire car with a job card that is not completed is in the
+    -- workshop and cannot be hired; odometer_* is the workshop's highest reading (test drives, check-in/out).
+    CREATE TABLE IF NOT EXISTS workshop_status (
+      vehicle_id text PRIMARY KEY REFERENCES vehicles(id),
+      in_workshop boolean NOT NULL DEFAULT false,
+      jobs jsonb NOT NULL DEFAULT '[]'::jsonb,
+      odometer_km integer,
+      odometer_at text,
+      odometer_source text NOT NULL DEFAULT '',
+      synced_at timestamptz NOT NULL DEFAULT now()
+    );
     -- Vehicles added or removed on the desk (Vehicle records, Homer 8 Dec 2026). added = true: a vehicle bought
     -- since the fleet list in lib/fleet.ts. A vehicle is removed while removed_at is set; its past bookings are kept.
     CREATE TABLE IF NOT EXISTS fleet_changes (
@@ -505,6 +517,114 @@ export async function ensureReady() {
     const db = pool();
     if (db) await loadFleetChanges(db).catch(() => undefined);
   }
+  // Which cars are in the workshop (waits only for the first check after a server starts).
+  await refreshWorkshopStatus();
+}
+
+// ---------- Workshop link ----------
+
+const WORKSHOP_SYNC_MS = 2 * 60 * 1000;
+const workshopSync = globalThis as unknown as { workshopSyncedAt?: number; workshopSyncing?: Promise<void> };
+
+// Pull the workshop's status for every hire car into workshop_status, and raise each car's odometer to the
+// workshop's reading when that is higher. If the workshop cannot be reached, the last status is kept.
+async function syncWorkshopStatus() {
+  const db = pool();
+  if (!db) return;
+  const cars = await fetchWorkshopStatus();
+  workshopSync.workshopSyncedAt = Date.now();
+  if (!cars) return;
+  const vehicles = await db.query<{ id: string; plate: string }>(`SELECT id, plate FROM vehicles`);
+  for (const vehicle of vehicles.rows) {
+    const car = cars.get(workshopPlateKey(vehicle.plate));
+    await db.query(
+      `INSERT INTO workshop_status (vehicle_id, in_workshop, jobs, odometer_km, odometer_at, odometer_source, synced_at)
+       VALUES ($1, $2, $3::jsonb, $4, $5, $6, now())
+       ON CONFLICT (vehicle_id) DO UPDATE SET
+         in_workshop = EXCLUDED.in_workshop, jobs = EXCLUDED.jobs, odometer_km = EXCLUDED.odometer_km,
+         odometer_at = EXCLUDED.odometer_at, odometer_source = EXCLUDED.odometer_source, synced_at = now()`,
+      [
+        vehicle.id,
+        Boolean(car?.inWorkshop),
+        JSON.stringify(car?.jobs || []),
+        car?.odometer?.km ?? null,
+        car?.odometer?.at ?? null,
+        car?.odometer ? car.odometer.source : "",
+      ],
+    );
+    if (car?.odometer) {
+      // Only ever upwards. updated_at is left alone: it is how the desk knows a car was checked after a hire.
+      await db.query(
+        `INSERT INTO vehicle_records (vehicle_id, odometer_km, updated_at, updated_by)
+         VALUES ($1, $2, to_timestamp(0), 'Workshop')
+         ON CONFLICT (vehicle_id) DO UPDATE SET odometer_km = EXCLUDED.odometer_km
+         WHERE vehicle_records.odometer_km IS NULL OR vehicle_records.odometer_km < EXCLUDED.odometer_km`,
+        [vehicle.id, car.odometer.km],
+      );
+    }
+  }
+}
+
+// Fresh enough workshop status: wait for the first sync, then refresh in the background every 2 minutes.
+export async function refreshWorkshopStatus(wait = false) {
+  const stale = Date.now() - (workshopSync.workshopSyncedAt || 0) > WORKSHOP_SYNC_MS;
+  if (stale && !workshopSync.workshopSyncing) {
+    workshopSync.workshopSyncing = syncWorkshopStatus()
+      .catch(() => console.error("workshop status sync failed"))
+      .finally(() => {
+        workshopSync.workshopSyncing = undefined;
+      });
+  }
+  if ((wait || !workshopSync.workshopSyncedAt) && workshopSync.workshopSyncing) await workshopSync.workshopSyncing;
+}
+
+export type WorkshopStatusRow = {
+  inWorkshop: boolean;
+  jobs: WorkshopJobCard[];
+  odometerKm: number | null;
+  odometerAt: string | null;
+  odometerSource: string;
+  syncedAt: string;
+};
+
+// Staff desk: the workshop status of every car, by vehicle id.
+export async function listWorkshopStatus(): Promise<Record<string, WorkshopStatusRow>> {
+  await ensureReady();
+  const db = pool();
+  if (!db) return {};
+  const result = await db.query<{
+    vehicle_id: string;
+    in_workshop: boolean;
+    jobs: WorkshopJobCard[];
+    odometer_km: number | null;
+    odometer_at: string | null;
+    odometer_source: string;
+    synced_at: Date;
+  }>(`SELECT vehicle_id, in_workshop, jobs, odometer_km, odometer_at, odometer_source, synced_at FROM workshop_status`);
+  const out: Record<string, WorkshopStatusRow> = {};
+  for (const row of result.rows) {
+    out[row.vehicle_id] = {
+      inWorkshop: Boolean(row.in_workshop),
+      jobs: Array.isArray(row.jobs) ? row.jobs : [],
+      odometerKm: row.odometer_km === null ? null : Number(row.odometer_km),
+      odometerAt: row.odometer_at,
+      odometerSource: row.odometer_source || "",
+      syncedAt: new Date(row.synced_at).toISOString(),
+    };
+  }
+  return out;
+}
+
+async function carsInWorkshop(client: Pool | PoolClient) {
+  const result = await client.query<{ vehicle_id: string; jobs: WorkshopJobCard[] }>(
+    `SELECT vehicle_id, jobs FROM workshop_status WHERE in_workshop`,
+  );
+  return new Map(result.rows.map((row) => [row.vehicle_id, Array.isArray(row.jobs) ? row.jobs : []]));
+}
+
+function workshopJobText(jobs: WorkshopJobCard[]) {
+  const numbers = jobs.map((job) => job.jobNumber).filter(Boolean);
+  return numbers.length ? " (job " + numbers.join(", ") + ")" : "";
 }
 
 let fleetLoadedAt = 0;
@@ -743,6 +863,8 @@ export async function loadAvailability(pickup: string, returnOn: string, from: s
   const calendar = Array.from({ length: 21 }, (_, index) => addDays(calendarFrom, index));
   const horizon = addDays(today, 180);
   const busy = await busyBookings(db, today, horizon);
+  // Cars in the workshop are not free on any date until their job card is completed.
+  for (const vehicleId of Array.from((await carsInWorkshop(db)).keys())) busy.push({ vehicleId, pickup: today, returnOn: addDays(horizon, 1) });
   // How many days after the pick-up the return is (not the hire days), to keep the same length when suggesting dates.
   const span = Math.max(0, (dayNumber(returnOn) ?? 0) - (dayNumber(pickup) ?? 0));
   const returnForSpan = (start: string) => (span === 0 ? start : addDays(start, span));
@@ -985,6 +1107,17 @@ async function pickVehicle(
   );
   const chosen = vehicle.rows[0];
   if (!chosen || !chosen.active) throw staffError("Choose a vehicle from the list.", 400);
+  const workshop = await client.query<{ jobs: WorkshopJobCard[] }>(
+    `SELECT jobs FROM workshop_status WHERE vehicle_id = $1 AND in_workshop`,
+    [chosen.id],
+  );
+  if (workshop.rows[0]) {
+    throw staffError(
+      chosen.plate + " is in the workshop" + workshopJobText(workshop.rows[0].jobs || []) +
+        ". It can be hired again once its job card is completed in the workshop app.",
+      409,
+    );
+  }
   if (want.model && chosen.model !== want.model) throw staffError(chosen.plate + " is a " + chosen.model + ". To change the model, use Edit.", 400);
   if (want.category && chosen.category !== want.category) {
     throw staffError(chosen.plate + " is not in the same class (" + want.category + "). Choose a vehicle in the same class.", 400);
@@ -1131,6 +1264,7 @@ async function createBookingInner(raw: Partial<BookingInput>, opts?: CreateOptio
          WHERE v.active = true
            AND v.model = $1
            AND NOT (v.id = ANY($4::text[]))
+           AND NOT EXISTS (SELECT 1 FROM workshop_status w WHERE w.vehicle_id = v.id AND w.in_workshop)
            AND NOT EXISTS (
              SELECT 1 FROM bookings b
              WHERE b.vehicle_id = v.id
@@ -1530,6 +1664,7 @@ async function decideQuote(db: Pool, id: string, staffNote: string, nextStatus: 
        FROM vehicles v
        WHERE v.active = true
          AND v.model = $1
+         AND NOT EXISTS (SELECT 1 FROM workshop_status w WHERE w.vehicle_id = v.id AND w.in_workshop)
          AND NOT EXISTS (
            SELECT 1 FROM bookings b
            WHERE b.vehicle_id = v.id
@@ -1831,6 +1966,7 @@ async function editBookingInner(id: string, raw: Partial<BookingEdit>, editedBy:
          FROM vehicles v
          WHERE v.active = true
            AND v.model = $1
+           AND NOT EXISTS (SELECT 1 FROM workshop_status w WHERE w.vehicle_id = v.id AND w.in_workshop)
            AND NOT EXISTS (
              SELECT 1 FROM bookings b
              WHERE b.vehicle_id = v.id

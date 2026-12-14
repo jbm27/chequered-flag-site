@@ -5,6 +5,7 @@ import { addDays, balanceOf, dayNumber, exclusiveEnd, formatDay, insurerAuthoris
 import DeskAddBooking from "./DeskAddBooking";
 import DeskEditBooking from "./DeskEditBooking";
 import DeskExtraVehicles from "./DeskExtraVehicles";
+import DeskContract from "./DeskContract";
 import DeskVehicleEdit from "./DeskVehicleEdit";
 import DeskFleetManage, { RemoveVehicle } from "./DeskFleetManage";
 import DeskVehicleJobs from "./DeskVehicleJobs";
@@ -1761,6 +1762,16 @@ export default function HireDesk() {
                 }}
               />
             )}
+            {detailOpen && (
+              <DeskContract
+                key={"c" + selected.id}
+                booking={selected}
+                onChanged={async (message) => {
+                  setNotice(message);
+                  await loadBookings();
+                }}
+              />
+            )}
             {!detailOpen && (
               <p className="mt-2 text-sm text-[#595959]">
                 {selected.model} · {short(selected.pickup)} to {short(selected.returnOn)} · {ksh(selected.total)}
@@ -2191,6 +2202,7 @@ export default function HireDesk() {
                           {booking.customerName}
                           <span className="block text-xs text-[#595959]">{booking.phone || "No phone"}</span>
                           <SourceTag source={booking.source} />
+                          <ContractTag contract={booking.contract} />
                         </td>
                         <td className="px-2 py-2.5">
                           {short(booking.pickup)}, {booking.pickTime}
@@ -2894,6 +2906,23 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
       <span className="text-[#595959]">{label}</span>
       <span className="min-w-0">{children}</span>
     </div>
+  );
+}
+
+// The hire contract check (Homer, 14 Dec 2026): signed, or still to sign (a new contract or an amendment).
+function ContractTag({ contract }: { contract?: { version: number; signed: boolean } }) {
+  if (!contract) return null;
+  const amended = contract.version > 1;
+  return (
+    <span
+      data-contract-tag={contract.signed ? "signed" : "unsigned"}
+      className={
+        "ml-1 mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] font-bold " +
+        (contract.signed ? "bg-[#ceead6] text-[#0d5a2a]" : "bg-[#fce8e6] text-[#a50e0e]")
+      }
+    >
+      {contract.signed ? (amended ? "Amended contract signed" : "Contract signed") : amended ? "Amendment to sign" : "Contract to sign"}
+    </span>
   );
 }
 

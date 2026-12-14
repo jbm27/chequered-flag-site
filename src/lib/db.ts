@@ -2,6 +2,7 @@ import crypto from "crypto";
 import { Pool, type PoolClient } from "pg";
 import { BASE_FLEET, FLEET, SALOON_MAKES, SALOON_MODEL, applyFleetChanges, fleetModels, joinableModels, modelById, vehicleById, type FleetChange } from "./fleet";
 import {
+  AGREEMENT_VERSION,
   LICENCE_ON_FILE_MONTHS,
   MAX_DRIVERS,
   cleanImage,
@@ -11,6 +12,7 @@ import {
   type BookingDocuments,
   type DriverDoc,
   type LicenceOnFile,
+  type SignatureDoc,
   type StoredDocuments,
 } from "./documents";
 import { VEHICLE_RECORDS } from "./vehicleRecords";
@@ -233,6 +235,25 @@ async function setup() {
     -- A car added to a booking is a replacement (e.g. while the hired car is repaired; free unless charged) or an
     -- extra car (charged), kept apart so the desk can see the amounts (Homer, 14 Dec 2026). Null on main bookings.
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS extra_kind text;
+    -- The hire contract (Homer, 14 Dec 2026): issued when a booking is made, signed on the desk screen, by a link
+    -- sent to the customer, or at checkout on the website. When the cars on a signed booking change, the contract
+    -- is amended (a new version of the same contract, to be signed), not issued again. cars: the cars it covers.
+    CREATE TABLE IF NOT EXISTS booking_contracts (
+      id serial PRIMARY KEY,
+      booking_id uuid NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+      version integer NOT NULL,
+      reason text NOT NULL DEFAULT '',
+      cars text NOT NULL DEFAULT '',
+      schedule jsonb NOT NULL,
+      agreement_version text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      created_by text NOT NULL DEFAULT '',
+      sign_token text UNIQUE,
+      signature jsonb,
+      signed_at timestamptz,
+      signed_via text,
+      UNIQUE (booking_id, version)
+    );
     CREATE INDEX IF NOT EXISTS bookings_parent_idx ON bookings (parent_id) WHERE parent_id IS NOT NULL;
     CREATE OR REPLACE FUNCTION bookings_sync_extra_status() RETURNS trigger AS $fn$
     BEGIN
@@ -964,9 +985,16 @@ async function pickVehicle(
   return { id: chosen.id, plate: chosen.plate, model: chosen.model, category: chosen.category, clash: clashes.rows[0]?.reference || "", clashes: clashes.rows };
 }
 
-export async function createBooking(
-  raw: Partial<BookingInput>,
-  opts?: {
+// Makes the booking, then issues its hire contract (signed already for a website booking, signed at checkout).
+export async function createBooking(raw: Partial<BookingInput>, opts?: CreateOptions): Promise<PublicBookingResult> {
+  const result = await createBookingInner(raw, opts);
+  const db = pool();
+  const made = db ? await db.query<{ id: string }>(`SELECT id::text FROM bookings WHERE reference = $1`, [result.reference]) : null;
+  if (made?.rows[0]) await syncContract(made.rows[0].id, opts?.deskPlaces?.by || opts?.moreCars?.by || (opts?.emailOptional ? "desk" : "website"));
+  return result;
+}
+
+type CreateOptions = {
     confirmed?: boolean;
     staffNote?: string;
     emailOptional?: boolean;
@@ -988,8 +1016,9 @@ export async function createBooking(
     // Desk only (Homer, 14 Dec 2026): more cars on the same booking, made with it (all or nothing). Each is an
     // extra car on the booking's one invoice, charged at its daily rate unless a charge is entered.
     moreCars?: { cars: ExtraVehicleInput[]; by: string };
-  },
-): Promise<PublicBookingResult> {
+};
+
+async function createBookingInner(raw: Partial<BookingInput>, opts?: CreateOptions): Promise<PublicBookingResult> {
   await ensureReady();
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
@@ -1626,6 +1655,12 @@ function deskPlaceDetails(location: string, category: VehicleCategory, place: De
 // If the model or dates change on a held or paid booking, a free vehicle is found again, keeping the
 // current vehicle when it is still free. Totals use the model's daily rate unless staff set the price by hand.
 export async function editBooking(id: string, raw: Partial<BookingEdit>, editedBy: string) {
+  const result = await editBookingInner(id, raw, editedBy);
+  if (/^[0-9a-f-]{36}$/i.test(id)) await syncContract(id, editedBy);
+  return result;
+}
+
+async function editBookingInner(id: string, raw: Partial<BookingEdit>, editedBy: string) {
   await ensureReady();
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
@@ -2123,6 +2158,24 @@ export async function markBookingsSeen(username: string) {
 // - a swap (`swapWith`): the one booking on that plate moves to this booking's current vehicle, if it is free
 //   for that booking's dates. Both moves happen together.
 export async function allocateVehicle(
+  id: string,
+  vehicleIdRaw: unknown,
+  allocatedBy: string,
+  overlapRaw?: { approve?: unknown; note?: unknown },
+  swapWithRaw?: unknown,
+) {
+  const result = await allocateVehicleInner(id, vehicleIdRaw, allocatedBy, overlapRaw, swapWithRaw);
+  // The car changed: the contract is amended (and the swapped booking's too).
+  const db = pool();
+  if (db && /^[0-9a-f-]{36}$/i.test(id)) await syncContract(id, allocatedBy);
+  if (db && result.swapped) {
+    const other = await db.query<{ id: string }>(`SELECT id::text FROM bookings WHERE reference = $1`, [result.swapped.reference]);
+    if (other.rows[0]) await syncContract(other.rows[0].id, allocatedBy);
+  }
+  return result;
+}
+
+async function allocateVehicleInner(
   id: string,
   vehicleIdRaw: unknown,
   allocatedBy: string,
@@ -3970,6 +4023,309 @@ export async function readInsurerAuthorisation(bookingId: string) {
   return { bytes: found.rows[0].file as Buffer, mime: String(found.rows[0].mime), name: String(found.rows[0].file_name || "authorisation") };
 }
 
+// ---------- The hire contract (Homer, 14 Dec 2026) ----------
+
+export type ContractVersion = {
+  version: number;
+  reason: string;
+  schedule: [string, string][];
+  agreementVersion: string;
+  createdAt: string;
+  createdBy: string;
+  signed: boolean;
+  signedAt: string | null;
+  signedVia: "desk" | "link" | "website" | null;
+  signature: SignatureDoc | null;
+  token: string | null;
+};
+
+type ContractCar = { key: string; label: string };
+
+// The cars a booking covers, as the contract lists them (plates when known).
+function contractCars(b: StaffBooking): ContractCar[] {
+  const main = vehicleById(String(b.vehicleId || ""));
+  const cars: ContractCar[] = [
+    { key: "main:" + (b.vehicleId || b.model), label: (main?.make || b.model) + (b.plate ? " " + b.plate : "") },
+  ];
+  for (const x of b.extraVehicles || []) {
+    cars.push({
+      key: x.kind + ":" + x.vehicleId + ":" + x.pickup + ":" + x.returnOn,
+      label:
+        (x.kind === "replacement" ? "Replacement car " : "Extra car ") + x.make + (x.plate ? " " + x.plate : "") +
+        " (" + formatDay(x.pickup) + " " + x.pickTime + " to " + formatDay(x.returnOn) + " " + x.retTime + ")",
+    });
+  }
+  return cars;
+}
+
+function contractSchedule(b: StaffBooking, drivers: string[], version: number, reason: string, previous: { version: number; signedAt: string | null } | null): [string, string][] {
+  const vehicle = vehicleById(String(b.vehicleId || ""));
+  const category = vehicle?.category || (fleetModels().find((m) => m.name === b.model)?.category ?? "saloon");
+  const cars = contractCars(b);
+  const where = b.deliverySummary && !/^collect/i.test(b.deliverySummary) ? b.deliverySummary : b.location;
+  const rows = bookingSchedule({
+    reference: b.reference,
+    hirer: b.insurer
+      ? { name: b.insurer.company + " (driver: " + b.customerName + ")", email: b.insurer.contactEmail || b.email, phone: b.insurer.contactPhone || b.phone }
+      : { name: b.customerName, email: b.email, phone: b.phone },
+    verification: "Licence and a valid ID or passport presented and checked at handover",
+    drivers: drivers.length ? drivers : [b.customerName],
+    vehicle: cars.map((c) => c.label).join("; "),
+    collect: where + ", " + formatDay(b.pickup) + ", " + b.pickTime + " EAT",
+    ret: where + ", " + formatDay(b.returnOn) + ", " + b.retTime + " EAT",
+    price:
+      "Hire " + ksh(b.hireTotal) +
+      ((b.extraVehicles || []).length ? " + other cars " + ksh((b.extraVehicles || []).reduce((sum, x) => sum + x.charge, 0)) : "") +
+      (b.insuranceTotal ? " + collision damage waiver " + ksh(b.insuranceTotal) : "") +
+      (b.deliveryFee ? " + delivery " + ksh(b.deliveryFee) : "") +
+      (b.discount ? " − discount " + ksh(b.discount) : "") +
+      " = " + ksh(b.total) + " (VAT included)",
+    damageLimit: damageLimitFor(vehicle?.model || b.model, category),
+    category,
+    waiver: b.insuranceTotal ? ksh(b.insuranceTotal) + " for " + b.days + (b.days === 1 ? " day" : " days") : "",
+    mileage: mileageFor(category),
+  });
+  // The schedule names the vehicles, so "registration given at handover" only when there's no plate yet.
+  const fixed = rows.map(([label, value]): [string, string] =>
+    label === "Vehicle" && b.plate ? [label, value.replace(/ \| registration given at handover$/, "")] : [label, value],
+  );
+  if (version > 1 && previous) {
+    fixed.splice(1, 0, [
+      "Amendment",
+      "Amendment " + (version - 1) + " (contract version " + version + "): " + reason +
+        ". This replaces the Booking Schedule of version " + previous.version +
+        (previous.signedAt ? ", signed " + formatDay(previous.signedAt.slice(0, 10)) : "") +
+        ". All other terms of the hire agreement are unchanged.",
+    ]);
+  }
+  return fixed;
+}
+
+// "Car changed from Toyota Prado KBP 406F to Toyota Prado KCB 722E; replacement car Toyota Axio KCH 310S added".
+function describeChange(before: string, after: ContractCar[]) {
+  const old = before.split("\n").filter(Boolean).map((line) => ({ key: line.split("=")[0], label: line.split("=").slice(1).join("=") }));
+  const short = (label: string) => label.split(" (")[0];
+  const parts: string[] = [];
+  const mainBefore = old.find((c) => c.key.startsWith("main:"));
+  const mainNow = after.find((c) => c.key.startsWith("main:"));
+  if (mainBefore && mainNow && mainBefore.label !== mainNow.label) parts.push("car changed from " + mainBefore.label + " to " + mainNow.label);
+  const oldOthers = old.filter((c) => !c.key.startsWith("main:"));
+  const newOthers = after.filter((c) => !c.key.startsWith("main:"));
+  for (const c of newOthers) if (!oldOthers.some((o) => o.key === c.key)) parts.push(short(c.label).replace(/^R/, "r").replace(/^E/, "e") + " added");
+  for (const o of oldOthers) if (!newOthers.some((c) => c.key === o.key)) parts.push(short(o.label).replace(/^R/, "r").replace(/^E/, "e") + " taken off");
+  const text = parts.join("; ") || "cars changed";
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function mapContract(row: Record<string, unknown>): ContractVersion {
+  return {
+    version: Number(row.version),
+    reason: String(row.reason || ""),
+    schedule: (row.schedule as [string, string][]) || [],
+    agreementVersion: String(row.agreement_version),
+    createdAt: new Date(row.created_at as string).toISOString(),
+    createdBy: String(row.created_by || ""),
+    signed: row.signed_at !== null && row.signed_at !== undefined,
+    signedAt: row.signed_at ? new Date(row.signed_at as string).toISOString() : null,
+    signedVia: (row.signed_via as ContractVersion["signedVia"]) || null,
+    signature: (row.signature as SignatureDoc) || null,
+    token: row.sign_token ? String(row.sign_token) : null,
+  };
+}
+
+// Issues the contract for a held or paid booking, or amends it when its cars changed. A version that is not
+// signed yet is brought up to date in place; a signed one gets an amendment (the next version) to sign.
+export async function syncContract(bookingId: string, by: string) {
+  const db = pool();
+  if (!db) return;
+  try {
+    const b = await listBookingById(bookingId);
+    if (!b || (b.status !== "pending" && b.status !== "confirmed")) return;
+    const client = await db.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`SELECT 1 FROM bookings WHERE id = $1 FOR UPDATE`, [bookingId]);
+      const latest = await client.query(`SELECT * FROM booking_contracts WHERE booking_id = $1 ORDER BY version DESC LIMIT 1`, [bookingId]);
+      const docs = await client.query<{ drivers: DriverDoc[]; signature: SignatureDoc; agreement_version: string; signed_at: Date; schedule: [string, string][] | null }>(
+        `SELECT drivers, signature, agreement_version, signed_at, schedule FROM booking_documents WHERE booking_id = $1`,
+        [bookingId],
+      );
+      const drivers = (docs.rows[0]?.drivers || []).map((d) => d.name).filter(Boolean);
+      const cars = contractCars(b);
+      const carsText = cars.map((c) => c.key + "=" + c.label).join("\n");
+      const row = latest.rows[0];
+      if (!row) {
+        // The first version. A website booking was signed at checkout: that signature is the contract's.
+        const web = docs.rows[0] && docs.rows[0].signature?.kind !== "none" ? docs.rows[0] : null;
+        await client.query(
+          `INSERT INTO booking_contracts (booking_id, version, reason, cars, schedule, agreement_version, created_by, signature, signed_at, signed_via)
+           VALUES ($1, 1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8, $9)`,
+          [
+            bookingId,
+            "Issued when the booking was made",
+            carsText,
+            JSON.stringify(web?.schedule || contractSchedule(b, drivers, 1, "", null)),
+            web ? web.agreement_version : AGREEMENT_VERSION,
+            by.slice(0, 60),
+            web ? JSON.stringify(web.signature) : null,
+            web ? web.signed_at : null,
+            web ? "website" : null,
+          ],
+        );
+      } else if (!row.signed_at || String(row.cars) !== carsText) {
+        const version = Number(row.version);
+        if (!row.signed_at) {
+          // Not signed yet: the same version, brought up to date (the link stays the same).
+          const previous = version > 1 ? (await client.query(`SELECT version, signed_at, cars FROM booking_contracts WHERE booking_id = $1 AND version = $2`, [bookingId, version - 1])).rows[0] : null;
+          // An amendment not signed yet describes every change since the last signed version.
+          const reason = previous ? describeChange(String(previous.cars), cars) : String(row.reason);
+          await client.query(`UPDATE booking_contracts SET cars = $3, schedule = $4::jsonb, agreement_version = $5, reason = $6 WHERE booking_id = $1 AND version = $2`, [
+            bookingId,
+            version,
+            carsText,
+            JSON.stringify(contractSchedule(b, drivers, version, reason, previous ? { version: Number(previous.version), signedAt: previous.signed_at ? new Date(previous.signed_at).toISOString() : null } : null)),
+            AGREEMENT_VERSION,
+            reason,
+          ]);
+        } else {
+          const reason = describeChange(String(row.cars), cars);
+          await client.query(
+            `INSERT INTO booking_contracts (booking_id, version, reason, cars, schedule, agreement_version, created_by)
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7)`,
+            [
+              bookingId,
+              version + 1,
+              reason,
+              carsText,
+              JSON.stringify(contractSchedule(b, drivers, version + 1, reason, { version, signedAt: new Date(row.signed_at).toISOString() })),
+              AGREEMENT_VERSION,
+              by.slice(0, 60),
+            ],
+          );
+        }
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  } catch (error) {
+    // The booking change has been saved; the contract catches up next time it is opened.
+    console.error("Contract update failed", error);
+  }
+}
+
+// The booking's contract, every version (staff). Issues it first if the booking has none yet.
+export async function bookingContracts(bookingId: string, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That booking was not found.", 404);
+  await syncContract(bookingId, by);
+  const rows = await db.query(`SELECT * FROM booking_contracts WHERE booking_id = $1 ORDER BY version`, [bookingId]);
+  return rows.rows.map(mapContract);
+}
+
+function cleanSignature(raw: unknown, fallbackName: string): SignatureDoc {
+  const sig = (raw || {}) as Record<string, unknown>;
+  const name = String(sig.name ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+  if (sig.kind === "typed") {
+    if (name.length < 2) throw staffError("Type the full name to sign.", 400);
+    return { kind: "typed", name };
+  }
+  if (sig.kind === "drawn") {
+    const image = cleanImage(sig.image, "the signature");
+    if (typeof image === "string") throw staffError("Draw the signature in the box to sign.", 400);
+    return { kind: "drawn", name: name || fallbackName, image };
+  }
+  throw staffError("Sign the contract first.", 400);
+}
+
+async function signVersion(where: string, params: unknown[], raw: unknown, via: "desk" | "link") {
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const found = await db.query(
+    `SELECT c.booking_id::text, c.version, c.signed_at, b.customer_name, b.status,
+            (SELECT MAX(version) FROM booking_contracts x WHERE x.booking_id = c.booking_id) AS latest
+     FROM booking_contracts c JOIN bookings b ON b.id = c.booking_id WHERE ${where}`,
+    params,
+  );
+  const row = found.rows[0];
+  if (!row) throw staffError("That contract was not found.", 404);
+  if (row.signed_at) throw staffError("This contract has already been signed.", 409);
+  if (Number(row.latest) !== Number(row.version)) throw staffError("This version has been replaced. Open the latest one to sign.", 409);
+  if (row.status !== "pending" && row.status !== "confirmed") throw staffError("This booking is no longer active.", 409);
+  const signature = cleanSignature(raw, String(row.customer_name));
+  await db.query(
+    `UPDATE booking_contracts SET signature = $3::jsonb, signed_at = now(), signed_via = $4 WHERE booking_id = $1 AND version = $2 AND signed_at IS NULL`,
+    [row.booking_id, row.version, JSON.stringify(signature), via],
+  );
+  return { ok: true, version: Number(row.version), bookingId: String(row.booking_id) };
+}
+
+// Signed on the desk screen, with the customer there.
+export async function signContractAtDesk(bookingId: string, version: unknown, raw: unknown) {
+  await ensureReady();
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That booking was not found.", 404);
+  return signVersion("c.booking_id = $1 AND c.version = $2", [bookingId, Number(version) || 0], raw, "desk");
+}
+
+// A link for the customer to sign the latest version on their own phone (staff send it by WhatsApp or email).
+export async function contractLink(bookingId: string, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That booking was not found.", 404);
+  await syncContract(bookingId, by);
+  const latest = await db.query(`SELECT version, signed_at, sign_token FROM booking_contracts WHERE booking_id = $1 ORDER BY version DESC LIMIT 1`, [bookingId]);
+  const row = latest.rows[0];
+  if (!row) throw staffError("This booking has no contract (it isn't held or paid).", 409);
+  if (row.signed_at) throw staffError("The latest version is already signed.", 409);
+  if (row.sign_token) return { token: String(row.sign_token), version: Number(row.version) };
+  const token = crypto.randomBytes(24).toString("base64url");
+  await db.query(`UPDATE booking_contracts SET sign_token = $3 WHERE booking_id = $1 AND version = $2`, [bookingId, row.version, token]);
+  return { token, version: Number(row.version) };
+}
+
+// The customer's signing page: only what they need to read and sign (no licences, no staff notes).
+export async function contractByToken(tokenRaw: unknown) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const token = String(tokenRaw ?? "");
+  if (!/^[A-Za-z0-9_-]{20,64}$/.test(token)) throw staffError("This link is not valid.", 404);
+  const found = await db.query(
+    `SELECT c.*, b.reference, b.customer_name, b.status,
+            (SELECT MAX(version) FROM booking_contracts x WHERE x.booking_id = c.booking_id) AS latest
+     FROM booking_contracts c JOIN bookings b ON b.id = c.booking_id WHERE c.sign_token = $1`,
+    [token],
+  );
+  const row = found.rows[0];
+  if (!row) throw staffError("This link is not valid.", 404);
+  const contract = mapContract(row);
+  return {
+    reference: String(row.reference),
+    customerName: String(row.customer_name),
+    version: contract.version,
+    reason: contract.version > 1 ? contract.reason : "",
+    schedule: contract.schedule,
+    agreementVersion: contract.agreementVersion,
+    signed: contract.signed,
+    signedAt: contract.signedAt,
+    replaced: Number(row.latest) !== contract.version,
+    active: row.status === "pending" || row.status === "confirmed",
+  };
+}
+
+export async function signContractByToken(tokenRaw: unknown, raw: unknown) {
+  await ensureReady();
+  const token = String(tokenRaw ?? "");
+  if (!/^[A-Za-z0-9_-]{20,64}$/.test(token)) throw staffError("This link is not valid.", 404);
+  return signVersion("c.sign_token = $1", [token], raw, "link");
+}
+
 // ---------- Regular customers and companies (Homer, 10 Dec 2026) ----------
 
 export type DirectoryEntry = {
@@ -4255,7 +4611,18 @@ async function attachExtras(bookings: StaffBooking[]): Promise<StaffBooking[]> {
     });
     byParent.set(String(row.parent_id), list);
   }
-  return bookings.map((b) => (byParent.has(b.id) ? { ...b, extraVehicles: byParent.get(b.id) } : b));
+  // The hire contract's latest version (Homer, 14 Dec 2026), for the "contract signed?" check on the desk.
+  const contracts = await db.query<{ booking_id: string; version: number; signed: boolean }>(
+    `SELECT DISTINCT ON (booking_id) booking_id::text, version, signed_at IS NOT NULL AS signed
+     FROM booking_contracts WHERE booking_id = ANY($1::uuid[]) ORDER BY booking_id, version DESC`,
+    [bookings.map((b) => b.id)],
+  );
+  const contractOf = new Map(contracts.rows.map((r) => [r.booking_id, { version: Number(r.version), signed: r.signed }]));
+  return bookings.map((b) => ({
+    ...b,
+    ...(byParent.has(b.id) ? { extraVehicles: byParent.get(b.id) } : {}),
+    ...(contractOf.has(b.id) ? { contract: contractOf.get(b.id) } : {}),
+  }));
 }
 
 // Adds a replacement or extra car to a held or paid booking, for days within its hire. The car must be free on
@@ -4281,6 +4648,7 @@ export async function addExtraVehicle(parentId: string, raw: ExtraVehicleInput, 
     await client.query("BEGIN");
     const result = await insertExtraVehicle(client, parentId, raw, by);
     await client.query("COMMIT");
+    await syncContract(parentId, by);
     return result;
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
@@ -4386,6 +4754,7 @@ export async function removeExtraVehicle(extraId: string, by: string) {
     await client.query(`UPDATE bookings SET total_due = GREATEST(0, total_due - $2) WHERE id = $1`, [row.parent_id, Number(row.hire_total)]);
     await recordInvoiceRevision(client, row.parent_id, before, by);
     await client.query("COMMIT");
+    await syncContract(row.parent_id, by);
     return { ok: true };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);

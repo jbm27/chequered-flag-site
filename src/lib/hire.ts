@@ -731,6 +731,7 @@ export type StaffBooking = {
   hasAuthorisation?: boolean; // the company's authorisation (letter, email or LPO) is attached
   customerPin?: string; // an ordinary booking's company KRA PIN, printed on the invoice
   extraVehicles?: ExtraVehicle[]; // replacement or extra cars used during the hire (one invoice for all)
+  contract?: { version: number; signed: boolean }; // the hire contract's latest version (version 2+ = amended)
   parentId?: string; // desk calendar only: a replacement or extra car's bar, standing for its main booking
   invoiceNumber?: number | null; // the final invoice number, given when the car is collected (Customer log)
   invoiceDate?: string; // YYYY-MM-DD

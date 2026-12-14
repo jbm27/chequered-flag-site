@@ -29,6 +29,9 @@ import DeskAccountSheet from "./DeskAccountSheet";
 // Chart colours (light desk theme). Blue = the measure; orange = second group; ink for text and the target line.
 const C = {
   bar: "#2a78d6",
+  // Cars out / income per day: insurance company jobs in the desk's insurance blue, other hires grey.
+  dayOther: "#9aa0a6",
+  dayInsurance: "#1a56c4",
   suv: "#eb6834",
   grid: "#e7e6e2",
   axis: "#52514e",
@@ -82,10 +85,15 @@ function DayColumns({
   pointLabel,
   axisLabel,
   detail,
+  insurance,
+  insuranceFormat,
 }: {
   title: string;
   subtitle: string;
   values: number[];
+  // The part of each day's value from insurance company jobs, shown blue at the foot of the column.
+  insurance?: number[];
+  insuranceFormat?: (n: number) => string;
   format: (n: number) => string;
   axisFormat: (n: number) => string;
   reference?: { value: number; label: string };
@@ -111,6 +119,16 @@ function DayColumns({
       <figcaption>
         <strong className="block text-[15px]">{title}</strong>
         <span className="text-[13px] text-[#595959]">{subtitle}</span>
+        {insurance && (
+          <span className="mt-1 flex flex-wrap gap-3 text-xs text-[#595959]" data-insurance-legend>
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block h-2.5 w-2.5 rounded-sm" style={{ background: C.dayInsurance }} /> Insurance jobs
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block h-2.5 w-2.5 rounded-sm" style={{ background: C.dayOther }} /> Other hires
+            </span>
+          </span>
+        )}
       </figcaption>
       <div className="relative mt-2 overflow-x-auto">
         <svg viewBox={"0 0 " + W + " " + H} className="block h-auto w-full min-w-[560px]" role="img" aria-label={title + ", " + monthLabel}>
@@ -128,6 +146,7 @@ function DayColumns({
             const future = i >= reportDays;
             const r = Math.min(4, h / 2, bw / 2);
             const top = pad.t + plotH - h;
+            const ins = Math.min(h, Math.max(0, ((insurance?.[i] || 0) / max) * plotH));
             return (
               <g key={i}>
                 {h > 0 && (
@@ -140,7 +159,20 @@ function DayColumns({
                       " Q" + (x + bw) + "," + top + " " + (x + bw) + "," + (top + r) +
                       " V" + (pad.t + plotH) + " Z"
                     }
-                    fill={C.bar}
+                    fill={insurance ? C.dayOther : C.bar}
+                    opacity={hover === null || hover === i ? 1 : 0.45}
+                  />
+                )}
+                {ins > 0 && (
+                  <path
+                    data-insurance-bar
+                    d={
+                      ins >= h - 0.01
+                        ? "M" + x + "," + (pad.t + plotH) + " V" + (top + r) + " Q" + x + "," + top + " " + (x + r) + "," + top +
+                          " H" + (x + bw - r) + " Q" + (x + bw) + "," + top + " " + (x + bw) + "," + (top + r) + " V" + (pad.t + plotH) + " Z"
+                        : "M" + x + "," + (pad.t + plotH) + " V" + (pad.t + plotH - ins) + " H" + (x + bw) + " V" + (pad.t + plotH) + " Z"
+                    }
+                    fill={C.dayInsurance}
                     opacity={hover === null || hover === i ? 1 : 0.45}
                   />
                 )}
@@ -182,6 +214,9 @@ function DayColumns({
           >
             <strong className="block">{pointLabel(hover)}</strong>
             <span className="block tabular-nums">{format(values[hover])}</span>
+            {insurance && insuranceFormat ? (
+              <span className="block font-bold text-[#174ea6]">{insuranceFormat(insurance[hover] || 0)}</span>
+            ) : null}
             <span className="block text-[#595959]">{detail(hover)}</span>
           </div>
         )}
@@ -701,6 +736,8 @@ export default function DeskPerformance({ today, canCorrect = false }: { today: 
           title="Cars out per day"
           subtitle={"Against the " + pct(UTILISATION_TARGET) + " target of " + targetCars + " cars a day"}
           values={stats.perDay.map((d) => d.cars)}
+          insurance={stats.perDay.map((d) => d.insCars)}
+          insuranceFormat={(n) => n + (n === 1 ? " on an insurance job" : " on insurance jobs")}
           format={(n) => n + " of " + fleet + " cars out"}
           axisFormat={(n) => String(Math.round(n))}
           reference={{ value: targetCars, label: "Target " + targetCars }}
@@ -714,6 +751,8 @@ export default function DeskPerformance({ today, canCorrect = false }: { today: 
           title="Income per day, net of VAT"
           subtitle="Hire and collision damage waiver, spread over each hire's days"
           values={stats.perDay.map((d) => Math.round(d.income))}
+          insurance={stats.perDay.map((d) => Math.round(d.insIncome))}
+          insuranceFormat={(n) => ksh(n) + " from insurance jobs"}
           format={(n) => ksh(n)}
           axisFormat={compact}
           reportDays={stats.reportDays}

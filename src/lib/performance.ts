@@ -96,7 +96,7 @@ export type MonthStats = {
   month: number; // 0-11
   dim: number;
   reportDays: number; // days counted so far (all days for a past month, up to today for this month)
-  perDay: { day: number; cars: number; income: number }[];
+  perDay: { day: number; cars: number; income: number; insCars: number; insIncome: number }[];
   perVehicle: { v: PerfVehicle; days: number; income: number; insuranceDays: number; insuranceIncome: number }[];
   income: number;
   hireDays: number;
@@ -112,7 +112,7 @@ export function monthStats(data: YearData, month: number): MonthStats {
   const dim = new Date(Date.UTC(data.year, month + 1, 0)).getUTCDate();
   const [ty, tm, td] = data.today.split("-").map(Number);
   const reportDays = data.year < ty || (data.year === ty && month < tm - 1) ? dim : data.year === ty && month === tm - 1 ? td : 0;
-  const perDay = Array.from({ length: dim }, (_, i) => ({ day: i + 1, cars: 0, income: 0 }));
+  const perDay = Array.from({ length: dim }, (_, i) => ({ day: i + 1, cars: 0, income: 0, insCars: 0, insIncome: 0 }));
   const perVehicle = data.vehicles.map((v) => ({ v, days: 0, income: 0, insuranceDays: 0, insuranceIncome: 0 }));
   perVehicle.forEach((row) => {
     const list = data.days[row.v.id] || [];
@@ -125,6 +125,8 @@ export function monthStats(data: YearData, month: number): MonthStats {
       if (insured.has(startIdx + i)) {
         row.insuranceDays += 1;
         row.insuranceIncome += value;
+        perDay[i].insCars += 1;
+        perDay[i].insIncome += value;
       }
       perDay[i].cars += 1;
       perDay[i].income += value;
@@ -192,7 +194,7 @@ export function periodStats(byYear: Record<number, YearData>, from: string, to: 
   const base = byYear[years[years.length - 1]];
   const today = years.map((year) => byYear[year].today).sort().at(-1) || base.today;
   const reportDays = dates.filter((iso) => iso <= today).length;
-  const perDay = dates.map((iso) => ({ day: Number(iso.slice(8, 10)), cars: 0, income: 0 }));
+  const perDay = dates.map((iso) => ({ day: Number(iso.slice(8, 10)), cars: 0, income: 0, insCars: 0, insIncome: 0 }));
   const perVehicle = base.vehicles.map((v) => ({ v, days: 0, income: 0, insuranceDays: 0, insuranceIncome: 0 }));
   perVehicle.forEach((row) => {
     const insured = Object.fromEntries(years.map((year) => [year, new Set(byYear[year].insurance?.[row.v.id] || [])]));
@@ -206,6 +208,8 @@ export function periodStats(byYear: Record<number, YearData>, from: string, to: 
       if (insured[year].has(index)) {
         row.insuranceDays += 1;
         row.insuranceIncome += value;
+        perDay[i].insCars += 1;
+        perDay[i].insIncome += value;
       }
       perDay[i].cars += 1;
       perDay[i].income += value;

@@ -2,6 +2,9 @@
 
 import { useMemo, useState } from "react";
 import { exclusiveEnd, ksh, type StaffBooking } from "../lib/hire";
+import { InsuranceBookings, InvoiceButton, InvoiceNumbers, InvoiceSearch } from "./DeskInvoices";
+import DeskBookingHistory from "./DeskBookingHistory";
+import DeskCompanies from "./DeskCompanies";
 
 // Customer log on the hire desk. Built from the bookings the desk already loads, so it needs no extra storage.
 // Customers are matched by mobile number (last 9 digits, so +254 7… and 07… match), or by email if there is no number.
@@ -37,6 +40,9 @@ const TABS = [
   { id: "all", label: "All customers" },
   { id: "regular", label: "Regular hirers" },
   { id: "top", label: "Top spenders" },
+  { id: "insurance", label: "Insurance bookings" },
+  { id: "history", label: "All bookings" },
+  { id: "companies", label: "Companies" },
 ] as const;
 type Tab = (typeof TABS)[number]["id"];
 
@@ -226,12 +232,18 @@ export default function DeskCustomers({
   licences = [],
   onOpenBooking,
   onLicenceRemoved,
+  canSetInvoiceNumbers = false,
+  canManageCompanies = false,
+  onChanged = () => undefined,
 }: {
   bookings: StaffBooking[];
   today: string;
   licences?: LicenceOnFileRow[];
   onOpenBooking: (id: string) => void;
   onLicenceRemoved?: (who: string) => void;
+  canSetInvoiceNumbers?: boolean;
+  canManageCompanies?: boolean;
+  onChanged?: (message: string) => void | Promise<void>;
 }) {
   const [tab, setTab] = useState<Tab>("all");
   const [sort, setSort] = useState<Sort>("recent");
@@ -243,12 +255,21 @@ export default function DeskCustomers({
     all: customers.length,
     regular: customers.filter((c) => c.regular).length,
     top: customers.filter((c) => c.top).length,
+    insurance: bookings.filter((b) => b.insurer && (b.status === "pending" || b.status === "confirmed")).length,
+    history: null,
+    companies: null,
   };
 
   const needle = query.trim().toLowerCase();
   const shown = customers
     .filter((c) => (tab === "regular" ? c.regular : tab === "top" ? c.top : true))
-    .filter((c) => !needle || [c.name, c.phone, c.email].join(" ").toLowerCase().includes(needle))
+    // Also matches a customer's invoice numbers ("23151", "#23151" or "INV-23151").
+    .filter((c) => {
+      if (!needle) return true;
+      if ([c.name, c.phone, c.email].join(" ").toLowerCase().includes(needle)) return true;
+      const digits = needle.replace(/^(inv)?[\s#-]*/, "");
+      return /^\d+$/.test(digits) && c.bookings.some((b) => String(b.invoiceNumber || "") === digits);
+    })
     .sort((a, b) => {
       if (sort === "hires") return b.hires.length - a.hires.length || b.paid - a.paid;
       if (sort === "paid") return b.paid - a.paid || b.hires.length - a.hires.length;
@@ -270,7 +291,8 @@ export default function DeskCustomers({
               (tab === item.id ? "bg-[#171717] text-white" : "bg-white text-[#171717]")
             }
           >
-            {item.label} ({counts[item.id]})
+            {item.label}
+            {counts[item.id] !== null ? " (" + counts[item.id] + ")" : ""}
           </button>
         ))}
       </div>
@@ -279,17 +301,33 @@ export default function DeskCustomers({
           ? "Customers with " + REGULAR_HIRES + " or more hires."
           : tab === "top"
             ? "Customers who have paid " + ksh(TOP_SPEND) + " or more in total."
+            : tab === "insurance"
+              ? "Hires booked by an insurance company: who authorised them, the invoice, and what is still to be paid."
+            : tab === "companies"
+              ? "Regular customers, companies and insurance companies. Their details fill in when you type their name in + Add booking (or choose the insurance company from the list)."
+            : tab === "history"
+              ? "Every booking, however old, newest first by the day the vehicle went out. Each shows the day it was booked."
             : "Everyone who has held or paid for a hire. Regular hirers have " +
               REGULAR_HIRES +
               "+ hires; top spenders have paid " +
               ksh(TOP_SPEND) +
               "+."}
       </p>
+      <InvoiceNumbers canSet={canSetInvoiceNumbers} refresh={bookings.map((b) => b.invoiceNumber || "").join(",")} />
+      <InvoiceSearch />
+      {tab === "companies" ? (
+        <DeskCompanies canManage={canManageCompanies} />
+      ) : tab === "history" ? (
+        <DeskBookingHistory onChanged={onChanged} canEditNumber={canSetInvoiceNumbers} />
+      ) : tab === "insurance" ? (
+        <InsuranceBookings bookings={bookings} today={today} onOpenBooking={onOpenBooking} onChanged={onChanged} />
+      ) : (
+      <>
       <div className="mb-3.5 flex flex-wrap items-center gap-3">
         <input
           type="text"
           aria-label="Search customers by name, phone or email"
-          placeholder="Search name, phone or email"
+          placeholder="Search name, phone, email or invoice #"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           className="h-10 w-full max-w-[320px] rounded-lg border border-[#c8c8c8] bg-white px-3 text-sm text-[#171717]"
@@ -319,6 +357,8 @@ export default function DeskCustomers({
           {shown.map((c) => {
             const isOpen = !!openKeys[c.key];
             const avgDays = Math.round((c.totalDays / c.hires.length) * 10) / 10;
+            // The latest hire (by pick-up date): its plate and invoice show on the row.
+            const latest = [...c.bookings].sort((x, y) => y.pickup.localeCompare(x.pickup))[0];
             const emails = new Set(c.bookings.map((b) => b.email.toLowerCase()).filter(Boolean));
             const licence =
               licences.find((l) => emails.has(l.email)) ||
@@ -326,10 +366,35 @@ export default function DeskCustomers({
               null;
             return (
               <li key={c.key} className="min-w-0 rounded-[10px] border border-[#e5e5e5] bg-[#fafaf8]">
-                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <strong className="text-[16px]">{c.name}</strong>
+                {/* Simple row (Homer, 8 Dec 2026): name, contact, number plate and the invoice for the latest hire.
+                    Everything else is under "Details". */}
+                <div className="grid items-center gap-x-4 gap-y-1.5 px-4 py-3 sm:[grid-template-columns:minmax(150px,1.2fr)_minmax(160px,1.4fr)_minmax(90px,0.7fr)_auto_auto]">
+                  <strong className="min-w-0 text-[16px]" data-cust-name>
+                    {c.name}
+                  </strong>
+                  <span className="min-w-0 break-words text-[13px] text-[#3c3c3c]">
+                    <a href={"tel:" + c.phone.replace(/\s/g, "")} className="underline">
+                      {c.phone}
+                    </a>
+                    {c.email ? <span className="block text-[#595959]">{c.email}</span> : null}
+                  </span>
+                  <span className="text-sm font-bold" data-cust-plate>
+                    {latest?.plate || <span className="font-normal text-[#595959]">No plate yet</span>}
+                  </span>
+                  <span>{latest && <InvoiceButton booking={latest} onIssued={onChanged} />}</span>
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    onClick={() => setOpenKeys((cur) => ({ ...cur, [c.key]: !cur[c.key] }))}
+                    className="inline-flex min-h-[34px] w-fit flex-none cursor-pointer items-center rounded-full border border-[#dadce0] bg-white px-3 text-[13px] font-bold"
+                  >
+                    {isOpen ? "Hide details ▲" : "Details ▼"}
+                  </button>
+                </div>
+
+                {isOpen && (
+                  <div className="border-t border-[#e5e5e5] px-4 pb-4 pt-3">
+                    <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
                       {c.regular && <Badge kind="regular" />}
                       {c.top && <Badge kind="top" />}
                       {c.onHire && <Badge kind="now" />}
@@ -338,34 +403,10 @@ export default function DeskCustomers({
                           Licence on file
                         </span>
                       )}
-                    </div>
-                    <div className="mt-0.5 text-[13px] text-[#595959]">
-                      <a href={"tel:" + c.phone.replace(/\s/g, "")} className="underline">
-                        {c.phone}
-                      </a>
-                      {c.email ? " · " + c.email : ""}
-                    </div>
-                    <div className="mt-1 text-sm">
-                      <strong>{plural(c.hires.length, "hire")}</strong> · {plural(c.totalDays, "day")} in total ·{" "}
-                      <strong>{ksh(c.paid)}</strong> paid
-                      <span className="text-[#595959]">
-                        {" · "}
-                        {c.last ? "last hired " + nice(c.last) : "first hire " + nice(c.next)}
+                      <span>
+                        <strong>{plural(c.hires.length, "hire")}</strong> · {plural(c.totalDays, "day")} in total · <strong>{ksh(c.paid)}</strong> paid
                       </span>
                     </div>
-                  </div>
-                  <button
-                    type="button"
-                    aria-expanded={isOpen}
-                    onClick={() => setOpenKeys((cur) => ({ ...cur, [c.key]: !cur[c.key] }))}
-                    className="inline-flex min-h-[40px] flex-none cursor-pointer items-center rounded-full border border-[#dadce0] bg-white px-4 text-[13px] font-bold"
-                  >
-                    {isOpen ? "Hide details ▲" : "Show details ▼"}
-                  </button>
-                </div>
-
-                {isOpen && (
-                  <div className="border-t border-[#e5e5e5] px-4 pb-4 pt-3">
                     <div className="grid gap-2 [grid-template-columns:repeat(auto-fit,minmax(132px,1fr))]">
                       <Fact label="Customer since" value={nice(c.first)} />
                       <Fact label="Last hire" value={c.last ? nice(c.last) : "Not started yet"} />
@@ -380,7 +421,7 @@ export default function DeskCustomers({
 
                     <div className="mt-3 text-[13px] font-bold uppercase tracking-[1.5px] text-[#595959]">Hire history</div>
                     <div className="relative mt-1.5 overflow-x-auto">
-                      <table className="w-full min-w-[560px] border-collapse text-left text-sm">
+                      <table className="w-full min-w-[720px] border-collapse text-left text-sm">
                         <thead>
                           <tr className="border-b border-[#e5e5e5] text-[13px] text-[#595959]">
                             <th className="px-2 py-1.5 font-semibold">Dates</th>
@@ -388,6 +429,7 @@ export default function DeskCustomers({
                             <th className="px-2 py-1.5 font-semibold">Length</th>
                             <th className="px-2 py-1.5 font-semibold">Total</th>
                             <th className="px-2 py-1.5 font-semibold">Status</th>
+                            <th className="px-2 py-1.5 font-semibold">Invoice</th>
                             <th className="px-2 py-1.5 font-semibold">
                               <span className="sr-only">Open</span>
                             </th>
@@ -400,13 +442,19 @@ export default function DeskCustomers({
                                 {nice(b.pickup)} to {nice(b.returnOn)}
                                 <span className="block text-xs text-[#595959]">{b.reference}</span>
                               </td>
-                              <td className="px-2 py-2">{b.model}</td>
+                              <td className="px-2 py-2">
+                                {b.model}
+                                {b.insurer && <span className="block text-xs font-bold text-[#174ea6]">Insurance: {b.insurer.company}</span>}
+                              </td>
                               <td className="px-2 py-2">{plural(b.days, "day")}</td>
                               <td className="px-2 py-2">{ksh(b.total)}</td>
                               <td className="px-2 py-2">
                                 <span className={"inline-block whitespace-nowrap rounded-[10px] border px-2 py-0.5 text-xs font-bold " + STATUS[b.status].cls}>
                                   {STATUS[b.status].label}
                                 </span>
+                              </td>
+                              <td className="px-2 py-2">
+                                <InvoiceButton booking={b} onIssued={onChanged} />
                               </td>
                               <td className="px-2 py-2 text-right">
                                 <button
@@ -428,6 +476,8 @@ export default function DeskCustomers({
             );
           })}
         </ul>
+      )}
+      </>
       )}
     </div>
   );

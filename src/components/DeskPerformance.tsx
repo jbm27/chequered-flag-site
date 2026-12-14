@@ -12,10 +12,13 @@ import {
   monthStats,
   periodStats,
   sampleYear,
+  type WorkshopDays,
   type YearData,
+  invoiceStats,
 } from "../lib/performance";
 import { buildReport, downloadBytes, reportDocx, reportFileName, reportPdf, reportXlsx } from "../lib/performanceReport";
 import { loadPdfLogo } from "../lib/bookingPdf";
+import DeskAccountSheet from "./DeskAccountSheet";
 
 // Performance analysis on the hire desk (owners only), modelled on the "Car Hire Analysis" spreadsheet:
 // cars out per day against the 70% utilisation target, income per day, utilisation and income per vehicle,
@@ -26,6 +29,9 @@ import { loadPdfLogo } from "../lib/bookingPdf";
 // Chart colours (light desk theme). Blue = the measure; orange = second group; ink for text and the target line.
 const C = {
   bar: "#2a78d6",
+  // Cars out / income per day: insurance company jobs in the desk's insurance blue, other hires grey.
+  dayOther: "#9aa0a6",
+  dayInsurance: "#1a56c4",
   suv: "#eb6834",
   grid: "#e7e6e2",
   axis: "#52514e",
@@ -79,10 +85,15 @@ function DayColumns({
   pointLabel,
   axisLabel,
   detail,
+  insurance,
+  insuranceFormat,
 }: {
   title: string;
   subtitle: string;
   values: number[];
+  // The part of each day's value from insurance company jobs, shown blue at the foot of the column.
+  insurance?: number[];
+  insuranceFormat?: (n: number) => string;
   format: (n: number) => string;
   axisFormat: (n: number) => string;
   reference?: { value: number; label: string };
@@ -108,6 +119,16 @@ function DayColumns({
       <figcaption>
         <strong className="block text-[15px]">{title}</strong>
         <span className="text-[13px] text-[#595959]">{subtitle}</span>
+        {insurance && (
+          <span className="mt-1 flex flex-wrap gap-3 text-xs text-[#595959]" data-insurance-legend>
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block h-2.5 w-2.5 rounded-sm" style={{ background: C.dayInsurance }} /> Insurance jobs
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block h-2.5 w-2.5 rounded-sm" style={{ background: C.dayOther }} /> Other hires
+            </span>
+          </span>
+        )}
       </figcaption>
       <div className="relative mt-2 overflow-x-auto">
         <svg viewBox={"0 0 " + W + " " + H} className="block h-auto w-full min-w-[560px]" role="img" aria-label={title + ", " + monthLabel}>
@@ -125,6 +146,7 @@ function DayColumns({
             const future = i >= reportDays;
             const r = Math.min(4, h / 2, bw / 2);
             const top = pad.t + plotH - h;
+            const ins = Math.min(h, Math.max(0, ((insurance?.[i] || 0) / max) * plotH));
             return (
               <g key={i}>
                 {h > 0 && (
@@ -137,7 +159,20 @@ function DayColumns({
                       " Q" + (x + bw) + "," + top + " " + (x + bw) + "," + (top + r) +
                       " V" + (pad.t + plotH) + " Z"
                     }
-                    fill={C.bar}
+                    fill={insurance ? C.dayOther : C.bar}
+                    opacity={hover === null || hover === i ? 1 : 0.45}
+                  />
+                )}
+                {ins > 0 && (
+                  <path
+                    data-insurance-bar
+                    d={
+                      ins >= h - 0.01
+                        ? "M" + x + "," + (pad.t + plotH) + " V" + (top + r) + " Q" + x + "," + top + " " + (x + r) + "," + top +
+                          " H" + (x + bw - r) + " Q" + (x + bw) + "," + top + " " + (x + bw) + "," + (top + r) + " V" + (pad.t + plotH) + " Z"
+                        : "M" + x + "," + (pad.t + plotH) + " V" + (pad.t + plotH - ins) + " H" + (x + bw) + " V" + (pad.t + plotH) + " Z"
+                    }
+                    fill={C.dayInsurance}
                     opacity={hover === null || hover === i ? 1 : 0.45}
                   />
                 )}
@@ -179,6 +214,9 @@ function DayColumns({
           >
             <strong className="block">{pointLabel(hover)}</strong>
             <span className="block tabular-nums">{format(values[hover])}</span>
+            {insurance && insuranceFormat ? (
+              <span className="block font-bold text-[#174ea6]">{insuranceFormat(insurance[hover] || 0)}</span>
+            ) : null}
             <span className="block text-[#595959]">{detail(hover)}</span>
           </div>
         )}
@@ -222,7 +260,7 @@ function plateCosts(body: { byPlate?: unknown } | null) {
   return byPlate;
 }
 
-export default function DeskPerformance({ today }: { today: string }) {
+export default function DeskPerformance({ today, canCorrect = false }: { today: string; canCorrect?: boolean }) {
   const thisYear = Number(today.slice(0, 4));
   const opening = monthPeriod(thisYear, Number(today.slice(5, 7)) - 1, today);
   const [from, setFrom] = useState(opening.start);
@@ -233,6 +271,7 @@ export default function DeskPerformance({ today }: { today: string }) {
   const [sample, setSample] = useState(false);
   const [maint, setMaint] = useState<MaintState>({ state: "loading" });
   const [showExport, setShowExport] = useState(false);
+  const [showSheet, setShowSheet] = useState(false);
   const [exportMonths, setExportMonths] = useState<number[]>([]);
   const [exportFormat, setExportFormat] = useState<"pdf" | "docx" | "xlsx">("pdf");
   const [exporting, setExporting] = useState(false);
@@ -324,6 +363,8 @@ export default function DeskPerformance({ today }: { today: string }) {
   const shown = shownYears[year] && shownYears[year].year === year ? shownYears[year] : null;
   const months = useMemo(() => (shown ? MONTHS.map((_, m) => monthStats(shown, m)) : []), [shown]);
   const stats = tooLong ? null : periodStats(shownYears, from, to);
+  // Invoiced, and earned but not invoiced yet: real bookings only (not the sample figures).
+  const billing = tooLong || sample ? null : invoiceStats(years, from, to);
   // Booked ahead: all held or paid hires after today (paid or not yet). Real bookings only, so 0 with sample figures.
   const bookedAhead = (!sample && Object.values(years).find((y) => y.bookedAhead)?.bookedAhead) || { income: 0, days: 0, last: null };
 
@@ -394,6 +435,18 @@ export default function DeskPerformance({ today }: { today: string }) {
         >
           Download report
         </button>
+        {canCorrect && (
+          <button
+            type="button"
+            aria-expanded={showSheet}
+            disabled={sample || !years[year]}
+            title={sample ? "Untick sample figures to correct the real figures" : undefined}
+            onClick={() => setShowSheet((v) => !v)}
+            className="inline-flex min-h-[40px] items-center rounded-lg border border-[#171717] bg-white px-4 text-[13px] font-bold text-[#171717] disabled:opacity-40"
+          >
+            Accountant&apos;s sheet
+          </button>
+        )}
         <label className="flex items-center gap-2 text-sm font-semibold">
           <input id="perfSample" type="checkbox" checked={sample} onChange={(e) => setSample(e.target.checked)} className="h-5 w-5" />
           Show sample figures
@@ -441,6 +494,20 @@ export default function DeskPerformance({ today }: { today: string }) {
 
       {error && <p className="text-sm font-bold text-[#a50e0e]">{error}</p>}
 
+      {showSheet && !sample && years[year] && (
+        <DeskAccountSheet
+          data={years[year]}
+          startMonth={year < thisYear ? month : Math.min(month, Number(today.slice(5, 7)) - 1)}
+          onSaved={async () => {
+            const response = await fetch("/api/hire/staff/performance?year=" + year, { cache: "no-store" });
+            const body = await response.json();
+            if (response.ok) {
+              loadedYears.current[year] = body as YearData;
+              setYears({ ...loadedYears.current });
+            }
+          }}
+        />
+      )}
       {showExport && (
         <div className="rounded-[10px] border border-[#171717] bg-white p-4">
           <strong className="block text-[15px]">Download a report</strong>
@@ -519,7 +586,15 @@ export default function DeskPerformance({ today }: { today: string }) {
                 if (!shown) return;
                 setExporting(true);
                 try {
-                  const report = buildReport(shown, exportMonths, sample);
+                  // Workshop (ws) days come from the workshop system. If it cannot be reached the report still downloads.
+                  let workshop: WorkshopDays | undefined;
+                  try {
+                    const res = await fetch("/api/hire/staff/performance/workshop?year=" + shown.year, { cache: "no-store" });
+                    if (res.ok) workshop = (await res.json()) as WorkshopDays;
+                  } catch {
+                    workshop = undefined;
+                  }
+                  const report = buildReport(shown, exportMonths, sample, workshop);
                   if (exportFormat === "pdf") {
                     downloadBytes(reportPdf(report, await loadPdfLogo()), reportFileName(report, "pdf"), "application/pdf");
                   } else if (exportFormat === "docx") {
@@ -594,7 +669,45 @@ export default function DeskPerformance({ today }: { today: string }) {
               : "No hires booked after today"
           }
         />
+        <Tile
+          label="Invoiced, net of VAT"
+          value={billing ? ksh(Math.round(billing.invoiced)) : "–"}
+          note={
+            !billing
+              ? sample
+                ? "Real bookings only"
+                : "Loading…"
+              : billing.invoicingStart
+                ? "By final invoice date, like the accounts. Insurance companies are invoiced when the car is back"
+                : "Starts once final invoices have numbers"
+          }
+        />
+        <Tile
+          label="Earned, not invoiced yet"
+          value={billing ? ksh(Math.round(billing.unbilled)) : "–"}
+          note={
+            !billing
+              ? undefined
+              : billing.unbilledDays
+                ? billing.unbilledDays.toLocaleString("en-US") +
+                  (billing.unbilledDays === 1 ? " hire day" : " hire days") +
+                  " to " +
+                  formatDayShort(billing.asOf) +
+                  " with no final invoice yet" +
+                  (billing.unbilledInsurance ? " (" + ksh(Math.round(billing.unbilledInsurance)) + " insurance)" : "")
+                : "Every hire day to " + formatDayShort(billing.asOf) + " is invoiced"
+          }
+        />
         <Tile label="Hire days" value={stats.hireDays.toLocaleString("en-US")} note={"Across " + fleet + " vehicles"} />
+        <Tile
+          label="Insurance jobs"
+          value={stats.insuranceDays.toLocaleString("en-US") + (stats.insuranceDays === 1 ? " day" : " days")}
+          note={
+            stats.insuranceDays
+              ? ksh(Math.round(stats.insuranceIncome)) + " of the income, net of VAT. Highlighted blue below"
+              : "No cars out on insurance company bookings"
+          }
+        />
         <Tile
           label="Average income per hire day"
           value={stats.hireDays ? ksh(Math.round(stats.income / stats.hireDays)) : "–"}
@@ -623,6 +736,8 @@ export default function DeskPerformance({ today }: { today: string }) {
           title="Cars out per day"
           subtitle={"Against the " + pct(UTILISATION_TARGET) + " target of " + targetCars + " cars a day"}
           values={stats.perDay.map((d) => d.cars)}
+          insurance={stats.perDay.map((d) => d.insCars)}
+          insuranceFormat={(n) => n + (n === 1 ? " on an insurance job" : " on insurance jobs")}
           format={(n) => n + " of " + fleet + " cars out"}
           axisFormat={(n) => String(Math.round(n))}
           reference={{ value: targetCars, label: "Target " + targetCars }}
@@ -636,6 +751,8 @@ export default function DeskPerformance({ today }: { today: string }) {
           title="Income per day, net of VAT"
           subtitle="Hire and collision damage waiver, spread over each hire's days"
           values={stats.perDay.map((d) => Math.round(d.income))}
+          insurance={stats.perDay.map((d) => Math.round(d.insIncome))}
+          insuranceFormat={(n) => ksh(n) + " from insurance jobs"}
           format={(n) => ksh(n)}
           axisFormat={compact}
           reportDays={stats.reportDays}
@@ -675,13 +792,18 @@ export default function DeskPerformance({ today }: { today: string }) {
               </tr>
             </thead>
             <tbody>
-              {rows.map(({ v, days, income }) => {
+              {rows.map(({ v, days, income, insuranceDays }) => {
                 const u = stats.reportDays ? days / stats.reportDays : 0;
                 const color = group(v.category) === "saloon" ? C.bar : C.suv;
                 return (
-                  <tr key={v.id} className="border-b border-[#f0efec] align-middle">
+                  <tr key={v.id} data-perf-row={v.plate} className={"border-b border-[#f0efec] align-middle" + (insuranceDays ? " bg-[#eef3fd]" : "")}>
                     <td className="px-2 py-1.5">
                       <strong>{v.plate}</strong> <span className="text-[#595959]">{v.model}</span>
+                      {insuranceDays > 0 && (
+                        <span data-insurance-days className="ml-1.5 whitespace-nowrap rounded-[10px] border border-[#aecbfa] bg-[#e8f0fe] px-2 py-0.5 text-[11px] font-bold text-[#174ea6]">
+                          Insurance · {insuranceDays} {insuranceDays === 1 ? "day" : "days"}
+                        </span>
+                      )}
                     </td>
                     <td className="px-2 py-1.5 tabular-nums">{days}</td>
                     <td className="px-2 py-1.5">

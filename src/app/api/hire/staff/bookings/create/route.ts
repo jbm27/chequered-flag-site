@@ -64,6 +64,11 @@ export async function POST(request: Request) {
         amountPaid: body.amountPaid,
         vehicleId: vehicleId || undefined,
         overlap,
+        insurer: body.insurer && typeof body.insurer === "object" ? body.insurer : undefined,
+        customerPin: body.customerPin,
+        moreCars: Array.isArray(body.moreCars) && body.moreCars.length
+          ? { cars: (body.moreCars as Record<string, unknown>[]).slice(0, 21), by: staff.username }
+          : undefined,
         customRate: body.customRate !== undefined && String(body.customRate).trim() !== "" ? { rate: body.customRate, by: staff.username } : undefined,
         deskPlaces:
           body.place && typeof body.place === "object"

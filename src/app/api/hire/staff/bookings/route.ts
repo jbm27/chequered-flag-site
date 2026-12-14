@@ -33,9 +33,8 @@ export async function GET() {
   }
   try {
     await requireStaff();
-    const bookings = await listBookings();
-    const records = await listVehicleRecords();
-    const licences = await listLicencesOnFile();
+    // Fetched together rather than one after another (each is a trip to the database).
+    const [bookings, records, licences] = await Promise.all([listBookings(), listVehicleRecords(), listLicencesOnFile()]);
     const fleet = FLEET.map((vehicle) => ({
       id: vehicle.id,
       model: vehicle.model,

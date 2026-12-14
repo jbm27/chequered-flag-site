@@ -41,6 +41,9 @@ export async function POST(request: Request) {
         amountPaid: body.amountPaid,
         hireTotal: body.hireTotal,
         insuranceTotal: body.insuranceTotal,
+        // Insurance company booking: details, null to clear, missing to leave as it is.
+        insurer: body.insurer === undefined ? undefined : body.insurer && typeof body.insurer === "object" ? body.insurer : null,
+        customerPin: body.customerPin,
         place:
           body.place && typeof body.place === "object"
             ? (body.place as { pickupMode?: unknown; pickupAddress?: unknown; returnMode?: unknown; returnAddress?: unknown })

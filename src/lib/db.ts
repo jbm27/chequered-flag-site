@@ -19,6 +19,7 @@ import { VEHICLE_RECORDS } from "./vehicleRecords";
 import { FUEL_LEVELS, type GateItem, type VehicleJob } from "./vehicleJobs";
 import type { CalendarBooking } from "./ics";
 import { canUseCalendarLink } from "./access";
+import { contractEmailReady, sendContractEmail, siteUrl } from "./notify";
 import {
   addDays,
   assessBooking,
@@ -254,6 +255,20 @@ async function setup() {
       signed_via text,
       UNIQUE (booking_id, version)
     );
+    -- Contract links emailed to the customer (Homer, 14 Dec 2026): automatically when a version is issued, or
+    -- from the desk. status: 'sent' or 'failed' (detail says why).
+    CREATE TABLE IF NOT EXISTS contract_messages (
+      id serial PRIMARY KEY,
+      booking_id uuid NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+      version integer NOT NULL,
+      channel text NOT NULL,
+      recipient text NOT NULL DEFAULT '',
+      status text NOT NULL,
+      detail text NOT NULL DEFAULT '',
+      sent_at timestamptz NOT NULL DEFAULT now(),
+      sent_by text NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS contract_messages_booking_idx ON contract_messages (booking_id);
     CREATE INDEX IF NOT EXISTS bookings_parent_idx ON bookings (parent_id) WHERE parent_id IS NOT NULL;
     CREATE OR REPLACE FUNCTION bookings_sync_extra_status() RETURNS trigger AS $fn$
     BEGIN
@@ -990,7 +1005,7 @@ export async function createBooking(raw: Partial<BookingInput>, opts?: CreateOpt
   const result = await createBookingInner(raw, opts);
   const db = pool();
   const made = db ? await db.query<{ id: string }>(`SELECT id::text FROM bookings WHERE reference = $1`, [result.reference]) : null;
-  if (made?.rows[0]) await syncContract(made.rows[0].id, opts?.deskPlaces?.by || opts?.moreCars?.by || (opts?.emailOptional ? "desk" : "website"));
+  if (made?.rows[0]) await syncContract(made.rows[0].id, opts?.deskPlaces?.by || opts?.moreCars?.by || (opts?.emailOptional ? "desk" : "website"), true);
   return result;
 }
 
@@ -1656,7 +1671,7 @@ function deskPlaceDetails(location: string, category: VehicleCategory, place: De
 // current vehicle when it is still free. Totals use the model's daily rate unless staff set the price by hand.
 export async function editBooking(id: string, raw: Partial<BookingEdit>, editedBy: string) {
   const result = await editBookingInner(id, raw, editedBy);
-  if (/^[0-9a-f-]{36}$/i.test(id)) await syncContract(id, editedBy);
+  if (/^[0-9a-f-]{36}$/i.test(id)) await syncContract(id, editedBy, true);
   return result;
 }
 
@@ -2167,10 +2182,10 @@ export async function allocateVehicle(
   const result = await allocateVehicleInner(id, vehicleIdRaw, allocatedBy, overlapRaw, swapWithRaw);
   // The car changed: the contract is amended (and the swapped booking's too).
   const db = pool();
-  if (db && /^[0-9a-f-]{36}$/i.test(id)) await syncContract(id, allocatedBy);
+  if (db && /^[0-9a-f-]{36}$/i.test(id)) await syncContract(id, allocatedBy, true);
   if (db && result.swapped) {
     const other = await db.query<{ id: string }>(`SELECT id::text FROM bookings WHERE reference = $1`, [result.swapped.reference]);
-    if (other.rows[0]) await syncContract(other.rows[0].id, allocatedBy);
+    if (other.rows[0]) await syncContract(other.rows[0].id, allocatedBy, true);
   }
   return result;
 }
@@ -4135,9 +4150,12 @@ function mapContract(row: Record<string, unknown>): ContractVersion {
 
 // Issues the contract for a held or paid booking, or amends it when its cars changed. A version that is not
 // signed yet is brought up to date in place; a signed one gets an amendment (the next version) to sign.
-export async function syncContract(bookingId: string, by: string) {
+// send: email the customer the link when this makes a new version to sign (booking changes only, not just
+// opening the booking, so older bookings aren't emailed when their contract is first issued on the desk).
+export async function syncContract(bookingId: string, by: string, send = false) {
   const db = pool();
   if (!db) return;
+  let issued = 0;
   try {
     const b = await listBookingById(bookingId);
     if (!b || (b.status !== "pending" && b.status !== "confirmed")) return;
@@ -4172,6 +4190,7 @@ export async function syncContract(bookingId: string, by: string) {
             web ? "website" : null,
           ],
         );
+        if (!web) issued = 1;
       } else if (!row.signed_at || String(row.cars) !== carsText) {
         const version = Number(row.version);
         if (!row.signed_at) {
@@ -4202,6 +4221,7 @@ export async function syncContract(bookingId: string, by: string) {
               by.slice(0, 60),
             ],
           );
+          issued = version + 1;
         }
       }
       await client.query("COMMIT");
@@ -4214,7 +4234,92 @@ export async function syncContract(bookingId: string, by: string) {
   } catch (error) {
     // The booking change has been saved; the contract catches up next time it is opened.
     console.error("Contract update failed", error);
+    return;
   }
+  if (send && issued) await emailContract(bookingId, issued, by, { auto: true });
+}
+
+// The signing token for a version, made the first time it is needed.
+async function versionToken(bookingId: string, version: number) {
+  const db = pool()!;
+  const found = await db.query(`SELECT sign_token FROM booking_contracts WHERE booking_id = $1 AND version = $2`, [bookingId, version]);
+  if (found.rows[0]?.sign_token) return String(found.rows[0].sign_token);
+  const token = crypto.randomBytes(24).toString("base64url");
+  const set = await db.query(`UPDATE booking_contracts SET sign_token = COALESCE(sign_token, $3) WHERE booking_id = $1 AND version = $2 RETURNING sign_token`, [bookingId, version, token]);
+  return String(set.rows[0].sign_token);
+}
+
+export type ContractMessage = { version: number; channel: string; recipient: string; status: "sent" | "failed" | "skipped"; detail: string; sentAt: string; sentBy: string };
+
+// Emails the customer the link to sign this version, and records it. Never throws. auto: sent once per version
+// and only when email is set up; from the desk it is sent again on request.
+async function emailContract(bookingId: string, version: number, by: string, opts: { auto?: boolean; origin?: string }): Promise<ContractMessage> {
+  const db = pool()!;
+  const now = new Date().toISOString();
+  const result = (status: ContractMessage["status"], detail: string, recipient = ""): ContractMessage => ({ version, channel: "email", recipient, status, detail, sentAt: now, sentBy: by });
+  try {
+    if (!contractEmailReady()) return result("skipped", "Email sending isn't set up.");
+    const b = await db.query(`SELECT reference, customer_name, email, status FROM bookings WHERE id = $1`, [bookingId]);
+    const booking = b.rows[0];
+    const to = String(booking?.email || "").trim();
+    if (!booking || (booking.status !== "pending" && booking.status !== "confirmed")) return result("skipped", "The booking isn't active.");
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) return result("skipped", "The booking has no email address.");
+    const v = await db.query(`SELECT reason, signed_at FROM booking_contracts WHERE booking_id = $1 AND version = $2`, [bookingId, version]);
+    if (!v.rows[0] || v.rows[0].signed_at) return result("skipped", "That version is already signed.", to);
+    if (opts.auto) {
+      const before = await db.query(`SELECT 1 FROM contract_messages WHERE booking_id = $1 AND version = $2 AND channel = 'email' AND status = 'sent' LIMIT 1`, [bookingId, version]);
+      if (before.rows[0]) return result("skipped", "Already emailed.", to);
+    }
+    const link = siteUrl(opts.origin) + "/contract?t=" + (await versionToken(bookingId, version));
+    const sent = await sendContractEmail({ to, name: String(booking.customer_name), reference: String(booking.reference), link, version, reason: String(v.rows[0].reason) });
+    const status = sent.ok ? "sent" : "failed";
+    const detail = sent.ok ? (opts.auto ? "Sent automatically" : "Sent from the desk") : sent.error || "The email could not be sent.";
+    await db.query(`INSERT INTO contract_messages (booking_id, version, channel, recipient, status, detail, sent_by) VALUES ($1, $2, 'email', $3, $4, $5, $6)`, [
+      bookingId,
+      version,
+      to,
+      status,
+      detail,
+      by.slice(0, 60),
+    ]);
+    if (!sent.ok) console.error("Contract email failed:", sent.error);
+    return result(status, detail, to);
+  } catch (error) {
+    console.error("Contract email failed", error);
+    return result("failed", "The email could not be sent.");
+  }
+}
+
+// From the desk: email the customer the link to sign the latest version (again).
+export async function emailContractNow(bookingId: string, by: string, origin: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That booking was not found.", 404);
+  if (!contractEmailReady()) throw staffError("Email sending isn't set up yet.", 409);
+  await syncContract(bookingId, by);
+  const latest = await db.query(`SELECT version, signed_at FROM booking_contracts WHERE booking_id = $1 ORDER BY version DESC LIMIT 1`, [bookingId]);
+  const row = latest.rows[0];
+  if (!row) throw staffError("This booking has no contract (it isn't held or paid).", 409);
+  if (row.signed_at) throw staffError("The latest version is already signed.", 409);
+  const sent = await emailContract(bookingId, Number(row.version), by, { origin });
+  if (sent.status !== "sent") throw staffError(sent.detail, sent.status === "skipped" ? 409 : 502);
+  return sent;
+}
+
+export async function contractMessages(bookingId: string): Promise<ContractMessage[]> {
+  const db = pool();
+  if (!db || !/^[0-9a-f-]{36}$/i.test(bookingId)) return [];
+  const rows = await db.query(`SELECT * FROM contract_messages WHERE booking_id = $1 ORDER BY sent_at DESC, id DESC LIMIT 20`, [bookingId]);
+  return rows.rows.map((r) => ({
+    version: Number(r.version),
+    channel: String(r.channel),
+    recipient: String(r.recipient),
+    status: r.status === "sent" ? "sent" : "failed",
+    detail: String(r.detail),
+    sentAt: new Date(r.sent_at).toISOString(),
+    sentBy: String(r.sent_by),
+  }));
 }
 
 // The booking's contract, every version (staff). Issues it first if the booking has none yet.
@@ -4648,7 +4753,7 @@ export async function addExtraVehicle(parentId: string, raw: ExtraVehicleInput, 
     await client.query("BEGIN");
     const result = await insertExtraVehicle(client, parentId, raw, by);
     await client.query("COMMIT");
-    await syncContract(parentId, by);
+    await syncContract(parentId, by, true);
     return result;
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);
@@ -4754,7 +4859,7 @@ export async function removeExtraVehicle(extraId: string, by: string) {
     await client.query(`UPDATE bookings SET total_due = GREATEST(0, total_due - $2) WHERE id = $1`, [row.parent_id, Number(row.hire_total)]);
     await recordInvoiceRevision(client, row.parent_id, before, by);
     await client.query("COMMIT");
-    await syncContract(row.parent_id, by);
+    await syncContract(row.parent_id, by, true);
     return { ok: true };
   } catch (error) {
     await client.query("ROLLBACK").catch(() => undefined);

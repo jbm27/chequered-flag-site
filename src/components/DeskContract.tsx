@@ -24,6 +24,7 @@ type Version = {
   signature: SignatureDoc | null;
   token: string | null;
 };
+type Message = { version: number; channel: string; recipient: string; status: "sent" | "failed"; detail: string; sentAt: string; sentBy: string };
 
 const btn = "inline-flex min-h-[38px] cursor-pointer items-center justify-center rounded-lg border px-3 text-[13px] font-bold disabled:opacity-50";
 const stamp = (iso: string) =>
@@ -75,6 +76,9 @@ export default function DeskContract({ booking, onChanged }: { booking: StaffBoo
   const [busy, setBusy] = useState(false);
   const [link, setLink] = useState("");
   const [copied, setCopied] = useState(false);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [emailReady, setEmailReady] = useState(false);
+  const [emailed, setEmailed] = useState("");
   // Reloads when the booking's cars change (an amendment may have been made).
   const carsKey = [booking.vehicleId, ...(booking.extraVehicles || []).map((x) => x.id)].join();
 
@@ -84,6 +88,8 @@ export default function DeskContract({ booking, onChanged }: { booking: StaffBoo
       const body = await r.json();
       if (!r.ok) throw new Error(body.error || "The contract could not be loaded.");
       setVersions(body.versions);
+      setMessages(body.messages || []);
+      setEmailReady(Boolean(body.emailReady));
     } catch (err) {
       setError(err instanceof Error ? err.message : "The contract could not be loaded.");
     }
@@ -91,6 +97,7 @@ export default function DeskContract({ booking, onChanged }: { booking: StaffBoo
   useEffect(() => {
     setVersions(null);
     setLink("");
+    setEmailed("");
     setSigning(false);
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -159,6 +166,31 @@ export default function DeskContract({ booking, onChanged }: { booking: StaffBoo
             >
               Send a link to sign
             </button>
+            {emailReady && booking.email && (
+              <button
+                type="button"
+                data-contract-email
+                disabled={busy}
+                className={btn + " border-[#171717] bg-white"}
+                onClick={async () => {
+                  setBusy(true);
+                  setError("");
+                  setEmailed("");
+                  try {
+                    await post({ action: "email" });
+                    setEmailed("Emailed the link to " + booking.email + ".");
+                    await load();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : "The email could not be sent.");
+                    await load();
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Email the link
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -229,6 +261,12 @@ export default function DeskContract({ booking, onChanged }: { booking: StaffBoo
         </div>
       )}
 
+      {emailed && (
+        <p role="status" data-contract-emailed className="mt-2 text-[13px] font-bold text-[#0d5a2a]">
+          {emailed}
+        </p>
+      )}
+
       {versions && versions.length > 0 && (
         <ol className="mt-2.5 grid gap-1.5 text-[13px]" data-contract-versions>
           {versions.map((v) => (
@@ -256,6 +294,19 @@ export default function DeskContract({ booking, onChanged }: { booking: StaffBoo
             </li>
           ))}
         </ol>
+      )}
+      {messages.length > 0 && (
+        <ul data-contract-messages className="mt-2 grid gap-1 text-[12px] text-[#595959]">
+          {messages.map((m, i) => (
+            <li key={i} data-contract-message={m.status}>
+              <span className={m.status === "sent" ? "font-bold text-[#0d5a2a]" : "font-bold text-[#a50e0e]"}>
+                {m.status === "sent" ? "Emailed" : "Email failed"}
+              </span>{" "}
+              {m.version === 1 ? "contract" : "amendment " + (m.version - 1)} to {m.recipient || "the customer"}, {stamp(m.sentAt)}
+              {m.status === "sent" ? " (" + m.detail.toLowerCase() + (m.sentBy && m.detail === "Sent from the desk" ? " by " + m.sentBy : "") + ")" : ": " + m.detail}
+            </li>
+          ))}
+        </ul>
       )}
       {error && versions && (
         <p role="alert" className="mt-2 text-sm font-bold text-[#a50e0e]">

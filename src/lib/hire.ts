@@ -756,6 +756,7 @@ export type ExtraVehicle = {
   days: number;
   charge: number;
   note: string;
+  kind: "replacement" | "extra"; // a replacement (usually free) or an extra car (charged)
 };
 
 // Insurance company bookings (Homer, 8 Dec 2026). The company pays after the car is taken, usually within a month,

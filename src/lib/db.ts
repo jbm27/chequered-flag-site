@@ -230,6 +230,9 @@ async function setup() {
     -- total_due is 0 because the main booking's total includes it, and it shows on the main booking's one invoice.
     -- It keeps the main booking's status (the trigger below), and is left out of the desk's booking lists.
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS parent_id uuid;
+    -- A car added to a booking is a replacement (e.g. while the hired car is repaired; free unless charged) or an
+    -- extra car (charged), kept apart so the desk can see the amounts (Homer, 14 Dec 2026). Null on main bookings.
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS extra_kind text;
     CREATE INDEX IF NOT EXISTS bookings_parent_idx ON bookings (parent_id) WHERE parent_id IS NOT NULL;
     CREATE OR REPLACE FUNCTION bookings_sync_extra_status() RETURNS trigger AS $fn$
     BEGIN
@@ -4224,6 +4227,8 @@ async function attachExtras(bookings: StaffBooking[]): Promise<StaffBooking[]> {
       days: Number(row.days),
       charge: Number(row.hire_total),
       note: String(row.staff_note || ""),
+      // Cars added before 14 Dec 2026 have no kind: free ones were replacements.
+      kind: row.extra_kind === "replacement" || (!row.extra_kind && Number(row.hire_total) === 0) ? "replacement" : "extra",
     });
     byParent.set(String(row.parent_id), list);
   }
@@ -4232,15 +4237,41 @@ async function attachExtras(bookings: StaffBooking[]): Promise<StaffBooking[]> {
 
 // Adds a replacement or extra car to a held or paid booking, for days within its hire. The car must be free on
 // those days. Its charge is added to the booking's total (so the invoice gets a new version if it has a number).
-export async function addExtraVehicle(
-  parentId: string,
-  raw: { vehicleId?: unknown; pickup?: unknown; returnOn?: unknown; pickTime?: unknown; retTime?: unknown; charge?: unknown; note?: unknown },
-  by: string,
-) {
+export type ExtraVehicleInput = {
+  kind?: unknown;
+  vehicleId?: unknown;
+  pickup?: unknown;
+  returnOn?: unknown;
+  pickTime?: unknown;
+  retTime?: unknown;
+  charge?: unknown;
+  note?: unknown;
+};
+
+export async function addExtraVehicle(parentId: string, raw: ExtraVehicleInput, by: string) {
   await ensureReady();
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
   if (!/^[0-9a-f-]{36}$/i.test(parentId)) throw staffError("That booking was not found.", 404);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await insertExtraVehicle(client, parentId, raw, by);
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+// Adds the car inside the caller's transaction (also used when a booking is made with several cars). kind
+// "replacement": free unless a charge is entered; "extra": charged at the car's daily rate unless one is entered.
+async function insertExtraVehicle(client: PoolClient, parentId: string, raw: ExtraVehicleInput, by: string, opts: { newBooking?: boolean } = {}) {
+  const kind = raw.kind === "replacement" ? "replacement" : raw.kind === "extra" ? "extra" : null;
+  if (!kind) throw staffError("Choose whether the car is a replacement or an extra car.", 400);
   const vehicleId = String(raw.vehicleId ?? "");
   const vehicle = FLEET.find((v) => v.id === vehicleId);
   if (!vehicle) throw staffError("Choose the car to add.", 400);
@@ -4251,13 +4282,12 @@ export async function addExtraVehicle(
   if (dayNumber(pickup) === null || dayNumber(returnOn) === null) throw staffError("Choose the days the car is used.", 400);
   if (returnOn < pickup) throw staffError("The car's return date must be on or after the day it goes out.", 400);
   if (!(HOURS as readonly string[]).includes(pickTime) || !(HOURS as readonly string[]).includes(retTime)) throw staffError("Choose the times.", 400);
-  const charge = wholeShillings(raw.charge);
+  const days = hireDays(pickup, returnOn, pickTime, retTime);
+  const blank = String(raw.charge ?? "").trim() === "";
+  const charge = blank ? (kind === "replacement" ? 0 : days * vehicle.rate) : wholeShillings(raw.charge);
   if (charge === null || charge > 10_000_000) throw staffError("Enter the charge for this car in whole shillings (0 if it's free).", 400);
   const note = String(raw.note ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
-  const days = hireDays(pickup, returnOn, pickTime, retTime);
-  const client = await db.connect();
-  try {
-    await client.query("BEGIN");
+  {
     const found = await client.query<{ status: string; reference: string; vehicle_id: string | null; pickup_on: string; return_on: string; parent_id: string | null }>(
       `SELECT status, reference, vehicle_id, pickup_on::text, return_on::text, parent_id::text FROM bookings WHERE id = $1 FOR UPDATE`,
       [parentId],
@@ -4278,15 +4308,15 @@ export async function addExtraVehicle(
       [vehicleId, pickup, exclusiveEnd(pickup, returnOn)],
     );
     if (clash.rows[0]) throw staffError(vehicle.plate + " is booked on those days (" + clash.rows[0].reference + "). Choose another car.", 409);
-    const before = await invoiceSnapshot(client, parentId);
+    const before = opts.newBooking ? null : await invoiceSnapshot(client, parentId);
     const count = await client.query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM bookings WHERE parent_id = $1`, [parentId]);
     const reference = parent.reference + "-" + (count.rows[0].n + 2);
     await client.query(
       `INSERT INTO bookings (id, reference, vehicle_id, model_name, customer_name, email, phone, pickup_on, return_on,
                              pickup_time, return_time, pickup_location, delivery_mode, delivery_summary, days, daily_rate,
-                             hire_total, insurance_total, total_due, status, source, staff_note, parent_id, amount_paid)
+                             hire_total, insurance_total, total_due, status, source, staff_note, parent_id, amount_paid, extra_kind)
        SELECT $2, $3, $4, $5, customer_name, email, phone, $6::date, $7::date, $8, $9, pickup_location, 'none',
-              'Replacement or extra car on ' || reference, $10, $11, $12, 0, 0, status, 'desk', $13, id, 0
+              $14 || reference, $10, $11, $12, 0, 0, status, 'desk', $13, id, 0, $15
        FROM bookings WHERE id = $1`,
       [
         parentId,
@@ -4302,17 +4332,13 @@ export async function addExtraVehicle(
         days ? Math.round(charge / days) : 0,
         charge,
         (note ? note + " · " : "") + "Added by " + by.slice(0, 60),
+        kind === "replacement" ? "Replacement car on " : "Extra car on ",
+        kind,
       ],
     );
     await client.query(`UPDATE bookings SET total_due = total_due + $2 WHERE id = $1`, [parentId, charge]);
-    await recordInvoiceRevision(client, parentId, before, by);
-    await client.query("COMMIT");
-    return { ok: true, reference };
-  } catch (error) {
-    await client.query("ROLLBACK").catch(() => undefined);
-    throw error;
-  } finally {
-    client.release();
+    if (before) await recordInvoiceRevision(client, parentId, before, by);
+    return { ok: true, reference, kind, charge, plate: vehicle.plate };
   }
 }
 

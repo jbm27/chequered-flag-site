@@ -602,7 +602,7 @@ export default function HireDesk() {
             pickTime: x.pickTime,
             retTime: x.retTime,
             days: x.days,
-            customerName: b.customerName + " (" + (x.note && !x.note.startsWith("Added by") ? "replacement" : "extra car") + ")",
+            customerName: b.customerName + " (" + (x.kind === "replacement" ? "replacement" : "extra car") + ")",
             extraVehicles: [],
             parentId: b.id,
           }),

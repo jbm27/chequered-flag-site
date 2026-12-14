@@ -67,7 +67,7 @@ export function invoiceFromBooking(booking: StaffBooking, make: string, logo?: D
     const n = Math.max(1, extra.days);
     lines.push({
       description:
-        "Car rental, " + extra.make + (extra.plate ? " " + extra.plate : "") + " (" + dayMonth(extra.pickup) + " " + extra.pickTime + " to " +
+        (extra.kind === "replacement" ? "Replacement car, " : "Extra car, ") + extra.make + (extra.plate ? " " + extra.plate : "") + " (" + dayMonth(extra.pickup) + " " + extra.pickTime + " to " +
         dayMonth(extra.returnOn) + " " + extra.retTime + ")" + (extra.note && !/^Added by /.test(extra.note) ? ", " + extra.note.replace(/ · Added by .*$/, "") : ""),
       qty: n.toFixed(1),
       unit: ksh(exVat(extra.charge / n)),
@@ -114,7 +114,7 @@ export function invoiceFromBooking(booking: StaffBooking, make: string, logo?: D
   // vehicle, the insured's own vehicle and the claim number.
   const vehicle = [
     (ins ? "Our vehicle: " : "Vehicle: ") + make + (booking.plate ? ", " + booking.plate : ""),
-    ...extras.map((x) => "Also used: " + x.make + (x.plate ? ", " + x.plate : "") + " (" + dayMonth(x.pickup) + " to " + dayMonth(x.returnOn) + ")"),
+    ...extras.map((x) => (x.kind === "replacement" ? "Replacement car: " : "Extra car: ") + x.make + (x.plate ? ", " + x.plate : "") + " (" + dayMonth(x.pickup) + " to " + dayMonth(x.returnOn) + ")"),
     ...(ins ? [] : ["Hired by: " + booking.customerName]),
     ...(ins && (ins.claimVehicleReg || ins.claimVehicleMake)
       ? ["Insured vehicle: " + [ins.claimVehicleReg, ins.claimVehicleMake].filter(Boolean).join(", ")]

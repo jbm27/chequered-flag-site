@@ -8,6 +8,13 @@ import type { DeskVehicle } from "./HireDesk";
 // Cars on this booking (Homer, 10 Dec 2026): a booking can be changed while the car is out on hire, and a
 // replacement or extra car added for some of its days, e.g. a saloon for three days while the hired Prado is
 // repaired. Each car holds its own days on the calendar, and the booking's one invoice lists every car used.
+// Replacement cars (free unless charged) and extra cars (charged) are kept apart (Homer, 14 Dec 2026) so the desk
+// can see clearly what each one adds to the bill.
+
+const KIND = {
+  replacement: { label: "Replacement car", tag: "border-[#f6c26b] bg-[#fef7e0] text-[#7a4b00]", hint: "Free unless you enter a charge" },
+  extra: { label: "Extra car", tag: "border-[#aecbfa] bg-[#e8f0fe] text-[#174ea6]", hint: "Charged at the car's daily rate" },
+} as const;
 
 const label = "mb-1 block text-[13px] text-[#595959]";
 const input = "h-10 w-full min-w-0 rounded-lg border border-[#c8c8c8] bg-white px-3 text-sm text-[#171717]";
@@ -30,7 +37,7 @@ export default function DeskExtraVehicles({
 }) {
   const extras = booking.extraVehicles || [];
   const today = todayNairobi();
-  const [adding, setAdding] = useState(false);
+  const [adding, setAdding] = useState<"" | "replacement" | "extra">("");
   const [vehicleId, setVehicleId] = useState("");
   const [pickup, setPickup] = useState(today > booking.pickup && today <= booking.returnOn ? today : booking.pickup);
   const [returnOn, setReturnOn] = useState(booking.returnOn);
@@ -44,7 +51,9 @@ export default function DeskExtraVehicles({
   const chosen = fleet.find((v) => v.id === vehicleId);
   const days = pickup && returnOn && returnOn >= pickup ? hireDays(pickup, returnOn, pickTime, retTime) : 0;
   const usual = chosen?.rate ? days * chosen.rate : 0;
-  const chargeText = charge ?? String(usual);
+  const chargeText = charge ?? (adding === "replacement" ? "0" : String(usual));
+  const totals = { replacement: 0, extra: 0 };
+  for (const x of extras) totals[x.kind] += x.charge;
   // Cars free on those days (the calendar's holds include other replacement cars).
   const options = fleet
     .filter((v) => v.id !== booking.vehicleId)
@@ -72,14 +81,19 @@ export default function DeskExtraVehicles({
         <div className="min-w-0">
           <strong className="block text-sm">Cars on this booking</strong>
           <p className="mt-0.5 text-[13px] text-[#595959]">
-            Add a replacement or extra car for some of the days, e.g. while the hired car is being repaired. It&apos;s
-            charged on top and listed on the same invoice.
+            A <strong>replacement car</strong> stands in while the hired car is off the road (free unless you charge for it).
+            An <strong>extra car</strong> is another car on the same hire (charged). Both go on the same invoice.
           </p>
         </div>
         {!adding && (
-          <button type="button" data-add-extra onClick={() => setAdding(true)} className={btn + " border-[#171717] bg-[#171717] text-white"}>
-            + Add a replacement or extra car
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" data-add-replacement onClick={() => { setAdding("replacement"); setCharge(null); }} className={btn + " border-[#171717] bg-white text-[#171717]"}>
+              + Replacement car
+            </button>
+            <button type="button" data-add-extra onClick={() => { setAdding("extra"); setCharge(null); }} className={btn + " border-[#171717] bg-[#171717] text-white"}>
+              + Extra car
+            </button>
+          </div>
         )}
       </div>
       <ul className="mt-2.5 grid gap-1.5 text-sm">
@@ -87,8 +101,9 @@ export default function DeskExtraVehicles({
           <strong>{booking.plate || "No plate yet"}</strong> {booking.model} · {day(booking.pickup)} {booking.pickTime} to {day(booking.returnOn)} {booking.retTime} · main car
         </li>
         {extras.map((x) => (
-          <li key={x.id} data-extra-row className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-white px-2.5 py-1.5">
+          <li key={x.id} data-extra-row={x.kind} className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-white px-2.5 py-1.5">
             <span className="min-w-0">
+              <span className={"mr-1.5 inline-block rounded-[10px] border px-2 py-0.5 text-[11px] font-bold " + KIND[x.kind].tag}>{KIND[x.kind].label}</span>
               <strong>{x.plate}</strong> {x.make} · {day(x.pickup)} {x.pickTime} to {day(x.returnOn)} {x.retTime} · {x.days} day{x.days === 1 ? "" : "s"} ·{" "}
               {x.charge ? ksh(x.charge) : "no charge"}
               {x.note && !x.note.startsWith("Added by") ? <span className="text-[#595959]"> · {x.note.replace(/ · Added by .*$/, "")}</span> : null}
@@ -112,8 +127,24 @@ export default function DeskExtraVehicles({
           </li>
         ))}
       </ul>
+      {extras.length > 0 && (
+        <p data-extra-totals className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-[13px]">
+          <span>
+            Replacement cars: <strong>{totals.replacement ? ksh(totals.replacement) : "no charge"}</strong>
+            <span className="text-[#595959]"> ({extras.filter((x) => x.kind === "replacement").length})</span>
+          </span>
+          <span>
+            Extra cars: <strong>{ksh(totals.extra)}</strong>
+            <span className="text-[#595959]"> ({extras.filter((x) => x.kind === "extra").length})</span>
+          </span>
+        </p>
+      )}
       {adding && (
-        <div className="mt-3 grid gap-3 rounded-lg border border-[#dadce0] bg-white p-3">
+        <div className="mt-3 grid gap-3 rounded-lg border border-[#dadce0] bg-white p-3" data-extra-form={adding}>
+          <strong className="text-sm">
+            Add {adding === "replacement" ? "a replacement car" : "an extra car"}{" "}
+            <span className="font-normal text-[#595959]">· {KIND[adding].hint}</span>
+          </strong>
           <div className="grid gap-3 [grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr))]">
             <div>
               <label htmlFor={"xFrom" + booking.id.slice(0, 6)} className={label}>
@@ -168,7 +199,9 @@ export default function DeskExtraVehicles({
               </label>
               <input id={"xCharge" + booking.id.slice(0, 6)} inputMode="numeric" value={chargeText} onChange={(e) => setCharge(e.target.value)} className={input} />
               <p className="mt-1 text-xs text-[#595959]">
-                {chosen?.rate ? days + " day" + (days === 1 ? "" : "s") + " × " + ksh(chosen.rate) + " = " + ksh(usual) + ". " : ""}0 if it&apos;s free.
+                {adding === "replacement"
+                  ? "Free by default." + (chosen?.rate ? " Usual price " + days + " day" + (days === 1 ? "" : "s") + " × " + ksh(chosen.rate) + " = " + ksh(usual) + "." : "")
+                  : (chosen?.rate ? days + " day" + (days === 1 ? "" : "s") + " × " + ksh(chosen.rate) + " = " + ksh(usual) + ". " : "") + "0 if it's free."}
               </p>
             </div>
           </div>
@@ -176,7 +209,7 @@ export default function DeskExtraVehicles({
             <label htmlFor={"xNote" + booking.id.slice(0, 6)} className={label}>
               Why (optional, shown on the invoice)
             </label>
-            <input id={"xNote" + booking.id.slice(0, 6)} value={note} onChange={(e) => setNote(e.target.value)} placeholder="e.g. replacement while the Prado is repaired" className={input} />
+            <input id={"xNote" + booking.id.slice(0, 6)} value={note} onChange={(e) => setNote(e.target.value)} placeholder={adding === "replacement" ? "e.g. while the Prado is repaired" : "e.g. second car for the family"} className={input} />
           </div>
           <div className="flex flex-wrap gap-2">
             <button
@@ -187,12 +220,12 @@ export default function DeskExtraVehicles({
               onClick={async () => {
                 if (!vehicleId) return setError("Choose the car.");
                 try {
-                  const result = await post({ action: "add", bookingId: booking.id, vehicleId, pickup, returnOn, pickTime, retTime, charge: chargeText, note });
-                  setAdding(false);
+                  const result = await post({ action: "add", kind: adding, bookingId: booking.id, vehicleId, pickup, returnOn, pickTime, retTime, charge: chargeText, note });
+                  setAdding("");
                   setVehicleId("");
                   setCharge(null);
                   setNote("");
-                  await onChanged((chosen?.plate || "The car") + " added to " + booking.reference + " (" + result.reference + ").");
+                  await onChanged((chosen?.plate || "The car") + " added to " + booking.reference + " as " + (adding === "replacement" ? "a replacement car" : "an extra car") + " (" + result.reference + ").");
                 } catch (err) {
                   setError(err instanceof Error ? err.message : "That could not be saved.");
                 }
@@ -200,7 +233,7 @@ export default function DeskExtraVehicles({
             >
               {busy ? "Saving…" : "Add to the booking"}
             </button>
-            <button type="button" onClick={() => { setAdding(false); setError(""); }} className={btn + " border-[#dadce0] bg-white"}>
+            <button type="button" onClick={() => { setAdding(""); setError(""); }} className={btn + " border-[#dadce0] bg-white"}>
               Cancel
             </button>
           </div>

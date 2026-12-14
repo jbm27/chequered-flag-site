@@ -18,7 +18,7 @@ import {
 import { VEHICLE_RECORDS } from "./vehicleRecords";
 import { FUEL_LEVELS, type GateItem, type VehicleJob } from "./vehicleJobs";
 import type { CalendarBooking } from "./ics";
-import { canUseCalendarLink } from "./access";
+import { canOverrideWorkshop, canUseCalendarLink } from "./access";
 import { fetchWorkshopStatus, plateKey as workshopPlateKey, type WorkshopJobCard } from "./workshopStatus";
 import { contractEmailReady, sendContractEmail, siteUrl } from "./notify";
 import {
@@ -531,10 +531,11 @@ const workshopSync = globalThis as unknown as { workshopSyncedAt?: number; works
 async function syncWorkshopStatus() {
   const db = pool();
   if (!db) return;
-  const cars = await fetchWorkshopStatus();
+  // The hire site's own list is the master list: ask the workshop about these plates, whoever it has them under.
+  const vehicles = await db.query<{ id: string; plate: string }>(`SELECT id, plate FROM vehicles`);
+  const cars = await fetchWorkshopStatus(vehicles.rows.map((vehicle) => vehicle.plate));
   workshopSync.workshopSyncedAt = Date.now();
   if (!cars) return;
-  const vehicles = await db.query<{ id: string; plate: string }>(`SELECT id, plate FROM vehicles`);
   for (const vehicle of vehicles.rows) {
     const car = cars.get(workshopPlateKey(vehicle.plate));
     await db.query(
@@ -1100,6 +1101,7 @@ async function pickVehicle(
   pickup: string,
   returnOn: string,
   ignoreId: string,
+  workshopOverride?: { by: string; note: string },
 ) {
   const vehicle = await client.query<{ id: string; model: string; plate: string; category: string; active: boolean }>(
     `SELECT id, model, plate, category, active FROM vehicles WHERE id = $1 FOR UPDATE`,
@@ -1111,12 +1113,17 @@ async function pickVehicle(
     `SELECT jobs FROM workshop_status WHERE vehicle_id = $1 AND in_workshop`,
     [chosen.id],
   );
+  let inWorkshop = "";
   if (workshop.rows[0]) {
-    throw staffError(
-      chosen.plate + " is in the workshop" + workshopJobText(workshop.rows[0].jobs || []) +
-        ". It can be hired again once its job card is completed in the workshop app.",
-      409,
-    );
+    inWorkshop = chosen.plate + " is in the workshop" + workshopJobText(workshop.rows[0].jobs || []);
+    if (!workshopOverride || !canOverrideWorkshop(workshopOverride.by)) {
+      throw staffError(
+        inWorkshop + ". It can be hired once the workshop releases it" +
+          (workshopOverride ? "; only Homer, James or Joyce can use it before then." : "."),
+        409,
+      );
+    }
+    if (workshopOverride.note.trim().length < 3) throw staffError("Add a short reason for using a car that's in the workshop.", 400);
   }
   if (want.model && chosen.model !== want.model) throw staffError(chosen.plate + " is a " + chosen.model + ". To change the model, use Edit.", 400);
   if (want.category && chosen.category !== want.category) {
@@ -1130,7 +1137,15 @@ async function pickVehicle(
      ORDER BY pickup_on`,
     [chosen.id, ignoreId, pickup, exclusiveEnd(pickup, returnOn)],
   );
-  return { id: chosen.id, plate: chosen.plate, model: chosen.model, category: chosen.category, clash: clashes.rows[0]?.reference || "", clashes: clashes.rows };
+  return {
+    id: chosen.id,
+    plate: chosen.plate,
+    model: chosen.model,
+    category: chosen.category,
+    clash: clashes.rows[0]?.reference || "",
+    clashes: clashes.rows,
+    inWorkshop,
+  };
 }
 
 // Makes the booking, then issues its hire contract (signed already for a website booking, signed at checkout).
@@ -2314,8 +2329,9 @@ export async function allocateVehicle(
   allocatedBy: string,
   overlapRaw?: { approve?: unknown; note?: unknown },
   swapWithRaw?: unknown,
+  workshopRaw?: { approve?: unknown; note?: unknown },
 ) {
-  const result = await allocateVehicleInner(id, vehicleIdRaw, allocatedBy, overlapRaw, swapWithRaw);
+  const result = await allocateVehicleInner(id, vehicleIdRaw, allocatedBy, overlapRaw, swapWithRaw, workshopRaw);
   // The car changed: the contract is amended (and the swapped booking's too).
   const db = pool();
   if (db && /^[0-9a-f-]{36}$/i.test(id)) await syncContract(id, allocatedBy, true);
@@ -2332,6 +2348,7 @@ async function allocateVehicleInner(
   allocatedBy: string,
   overlapRaw?: { approve?: unknown; note?: unknown },
   swapWithRaw?: unknown,
+  workshopRaw?: { approve?: unknown; note?: unknown },
 ) {
   await ensureReady();
   const db = pool();
@@ -2364,7 +2381,10 @@ async function allocateVehicleInner(
       [row.vehicle_id || "", row.model_name],
     );
     const category = cls.rows[0]?.category || "";
-    const chosen = await pickVehicle(client, vehicleId, { category }, row.pickup_on, row.return_on, id);
+    // Homer, James or Joyce can use a car the workshop hasn't released yet, with a reason.
+    const workshopNote = String(workshopRaw?.note ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+    const workshopOverride = workshopRaw?.approve === true ? { by, note: workshopNote } : undefined;
+    const chosen = await pickVehicle(client, vehicleId, { category }, row.pickup_on, row.return_on, id, workshopOverride);
     const note = (text: string) =>
       `staff_note = left(CASE WHEN staff_note = '' THEN ${text} ELSE staff_note || ' · ' || ${text} END, 500)`;
 
@@ -2409,13 +2429,14 @@ async function allocateVehicleInner(
     if (chosen.clash && !approve) {
       throw staffError(chosen.plate + " is already booked on " + chosen.clash + " for those dates. Swap plates or approve the overlap.", 409);
     }
-    if (chosen.id === row.vehicle_id && !chosen.clash) {
+    if (chosen.id === row.vehicle_id && !chosen.clash && !chosen.inWorkshop) {
       await client.query("COMMIT");
       return { ok: true, reference: row.reference, plate: chosen.plate, overlap: "", swapped: null };
     }
     const stamp =
       chosen.plate + (chosen.model !== row.model_name ? " (" + chosen.model + ")" : "") + " allocated by " + by + " on " + todayNairobi() +
-      (chosen.clash ? ", overlapping " + chosen.clash + " (approved)" : "") + ".";
+      (chosen.clash ? ", overlapping " + chosen.clash + " (approved)" : "") +
+      (chosen.inWorkshop ? "; still in the workshop, used anyway: " + workshopNote : "") + ".";
     const invoiceBefore = await invoiceSnapshot(client, row.id);
     await client.query(
       `UPDATE bookings

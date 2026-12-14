@@ -7,7 +7,7 @@ import { exclusiveEnd, type StaffBooking } from "../lib/hire";
 // friend collecting the day another hire comes back). The server checks the same rules when it saves.
 // Customers on the website can never make an overlapping booking.
 
-export type PlateOption = { id: string; plate: string; model?: string };
+export type PlateOption = { id: string; plate: string; model?: string; inWorkshop?: boolean };
 
 // The held or paid bookings a vehicle already has on these dates (other than `ignoreId`).
 export function clashesFor(vehicleId: string, pickup: string, returnOn: string, holds: StaffBooking[], ignoreId = "") {
@@ -86,7 +86,8 @@ export default function DeskPlateChoice({
             {vehicle.plate}
             {vehicle.model ? " " + vehicle.model : ""}
             {vehicle.id === currentId ? " (current)" : ""}
-            {c.length ? " · booked on " + c.map((b) => b.reference).join(", ") + " (overlap)" : vehicle.id === currentId ? "" : " (free)"}
+            {vehicle.inWorkshop ? " · in the workshop" : ""}
+            {c.length ? " · booked on " + c.map((b) => b.reference).join(", ") + " (overlap)" : vehicle.id === currentId || vehicle.inWorkshop ? "" : " (free)"}
           </option>
         ))}
       </select>

@@ -22,7 +22,7 @@ import { useCalendarScroll } from "./useCalendarScroll";
 import { bookingCodes, duplicateCodes, looksLikeMpesaCode, normaliseCode } from "../lib/payments";
 import DeskCustomers, { type LicenceOnFileRow } from "./DeskCustomers";
 import DeskPerformance from "./DeskPerformance";
-import { canCorrectReport, canManageCompanies, canManageDiscountCodes, canManageFleet, canSetInvoiceNumbers, canSeePerformance, canUseCalendarLink } from "../lib/access";
+import { canCorrectReport, canManageCompanies, canManageDiscountCodes, canManageFleet, canSetInvoiceNumbers, canOverrideWorkshop, canSeePerformance, canUseCalendarLink } from "../lib/access";
 import DeskDocuments from "./DeskDocuments";
 import WorkshopHistory from "./WorkshopHistory";
 import { InvoiceNumberEditing, VehicleInvoices } from "./DeskInvoices";
@@ -1844,6 +1844,7 @@ export default function HireDesk() {
                       booking={selected}
                       fleet={fleet}
                       holds={carHolds}
+                      canOverrideWorkshop={canOverrideWorkshop(signedIn)}
                       onSaved={async (text) => {
                         setMessage("");
                         setNotice(text);
@@ -2587,8 +2588,8 @@ export default function HireDesk() {
                           )}
                           {inShop && (
                             <p className="rounded-md border border-[#f5b971] bg-[#fff4e5] px-3 py-2 text-[13px] text-[#8a4b00]">
-                              In the workshop{shopJobs ? " (" + shopJobs + ")" : ""}. It can&apos;t be hired until the job card is completed in the
-                              workshop app.
+                              In the workshop{shopJobs ? " (" + shopJobs + ")" : ""}. It can&apos;t be hired until the workshop releases it
+                              (Homer, James or Joyce can use it anyway with a reason, under Change vehicle).
                               {clash ? " " + clash.customerName + "'s hire on " + short(clash.pickup) + " is on this car: change the vehicle." : ""}
                             </p>
                           )}

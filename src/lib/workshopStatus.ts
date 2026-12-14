@@ -1,5 +1,5 @@
 // Server-only. Which hire cars are in the workshop, and the workshop's latest odometer reading for each.
-// The workshop is the source: a car with a job card that is not completed yet must not be hired.
+// The workshop is the source: a car with an open job card (not released yet) must not be hired.
 // HIRE_FLEET_API_KEY is sent only to the workshop. Never log it or the Authorization header.
 
 const PRODUCTION_WORKSHOP = "https://workshopmanagementproductiona8e5.up.railway.app";
@@ -56,11 +56,15 @@ export function interpretWorkshopStatus(body: unknown): Map<string, WorkshopCar>
 }
 
 /** Fetch every hire car's status from the workshop. null when it cannot be reached (keep what we had). */
-export async function fetchWorkshopStatus(): Promise<Map<string, WorkshopCar> | null> {
+export async function fetchWorkshopStatus(plates: string[]): Promise<Map<string, WorkshopCar> | null> {
   const key = process.env.HIRE_FLEET_API_KEY?.trim() || "";
   if (!key) return null;
+  const wanted = Array.from(new Set(plates.map(plateKey).filter(Boolean))).slice(0, 200);
+  if (!wanted.length) return new Map();
   try {
-    const response = await fetch(workshopApiBase() + "/api/fleet/status", {
+    const url = new URL(workshopApiBase() + "/api/fleet/status");
+    url.searchParams.set("plates", wanted.join(","));
+    const response = await fetch(url, {
       method: "GET",
       headers: { Accept: "application/json", Authorization: `Bearer ${key}` },
       cache: "no-store",

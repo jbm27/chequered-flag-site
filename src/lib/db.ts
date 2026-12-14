@@ -985,6 +985,9 @@ export async function createBooking(
     customerPin?: unknown;
     // Desk only: booked by an insurance company (details checked with cleanInsurer).
     insurer?: unknown;
+    // Desk only (Homer, 14 Dec 2026): more cars on the same booking, made with it (all or nothing). Each is an
+    // extra car on the booking's one invoice, charged at its daily rate unless a charge is entered.
+    moreCars?: { cars: ExtraVehicleInput[]; by: string };
   },
 ): Promise<PublicBookingResult> {
   await ensureReady();
@@ -1041,7 +1044,7 @@ export async function createBooking(
   } else if (opts?.amountPaid !== undefined && String(opts.amountPaid).trim() !== "") {
     const parsed = wholeShillings(opts.amountPaid);
     if (parsed === null) throw staffError("Enter the amount paid so far as a whole number of shillings.", 400);
-    if (!booking.manual && parsed > booking.total) {
+    if (!booking.manual && parsed > booking.total && !opts?.moreCars?.cars.length) {
       throw staffError("The amount paid so far cannot be more than the total of " + ksh(booking.total) + ".", 400);
     }
     amountPaid = parsed;
@@ -1083,6 +1086,7 @@ export async function createBooking(
          FROM vehicles v
          WHERE v.active = true
            AND v.model = $1
+           AND NOT (v.id = ANY($4::text[]))
            AND NOT EXISTS (
              SELECT 1 FROM bookings b
              WHERE b.vehicle_id = v.id
@@ -1092,7 +1096,8 @@ export async function createBooking(
            )
          ORDER BY v.id
          FOR UPDATE OF v`,
-        [model.name, booking.pickup, end],
+        // Not one of the more cars chosen for this booking.
+        [model.name, booking.pickup, end, (opts?.moreCars?.cars || []).map((car) => String(car.vehicleId ?? ""))],
       );
       vehicleId = locked.rows[0]?.id || null;
       if (!vehicleId) {
@@ -1173,6 +1178,24 @@ export async function createBooking(
     }
     if (!inserted) throw new Error("Could not save the booking. Please try again.");
     if (insurer) await client.query(`UPDATE bookings SET insurer = $2::jsonb WHERE id = $1`, [bookingId, JSON.stringify(insurer)]);
+    const moreCars = opts?.moreCars?.cars || [];
+    if (moreCars.length) {
+      if (booking.manual) throw staffError("Choose where the car is collected and returned before adding more cars.", 400);
+      if (moreCars.length > 20) throw staffError("Add up to 20 more cars on one booking.", 400);
+      const chosenIds = new Set<string>();
+      for (let index = 0; index < moreCars.length; index += 1) {
+        const car = moreCars[index];
+        const id = String(car.vehicleId ?? "");
+        if (!id) throw staffError("Choose the car for car " + (index + 2) + ".", 400);
+        if (chosenIds.has(id)) throw staffError("The same car is chosen twice. Choose a different car for car " + (index + 2) + ".", 400);
+        chosenIds.add(id);
+        await insertExtraVehicle(client, bookingId, { ...car, kind: "extra" }, opts!.moreCars!.by, { newBooking: true });
+      }
+      const after = await client.query<{ total_due: number }>(`SELECT total_due FROM bookings WHERE id = $1`, [bookingId]);
+      const fullTotal = Number(after.rows[0].total_due);
+      if (opts?.confirmed) await client.query(`UPDATE bookings SET amount_paid = $2 WHERE id = $1`, [bookingId, fullTotal]);
+      else if (amountPaid > fullTotal) throw staffError("The amount paid so far cannot be more than the total of " + ksh(fullTotal) + ".", 400);
+    }
     const customerPin = insurer ? "" : cleanPin(opts?.customerPin);
     if (customerPin) await client.query(`UPDATE bookings SET customer_pin = $2 WHERE id = $1`, [bookingId, customerPin]);
     // Desk bookings save the customer (or insurance company) for next time.

@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { mpesaCodeHint } from "../lib/payments";
 import Marked from "./Marked";
 import DeskPlateChoice, { clashesFor } from "./DeskPlateChoice";
+import DeskMoreCars, { moreCarCharge, type MoreCar } from "./DeskMoreCars";
 import PinPicker from "./PinPicker";
 import { BookingKind, ClaimVehicle, CustomerNameInput, InsuranceSection, InsurerAuthorisation, InsurerCompany } from "./DeskInsurerFields";
 import {
@@ -113,6 +114,9 @@ export default function DeskAddBooking({
   const [overlapNote, setOverlapNote] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  // Several cars on one booking (Homer, 14 Dec 2026): off = one car, as usual.
+  const [multi, setMulti] = useState(false);
+  const [moreCars, setMoreCars] = useState<MoreCar[]>([]);
 
   const model = models.find((item) => item.id === modelId) || models[0];
   const dateError = dateProblem(pickup, returnOn);
@@ -143,7 +147,10 @@ export default function DeskAddBooking({
   const dayRate = model ? (rateTyped && rateValid ? Number(rateText) : model.rate) : 0;
   const hireTotal = days * dayRate;
   const coverTotal = model && insure ? days * model.addon : 0;
-  const total = hireTotal + coverTotal + fee;
+  const carFleet = fleet.map((v) => ({ id: v.id, plate: v.plate || v.id, make: v.make, model: v.model, rate: v.rate }));
+  const extraCars = multi ? moreCars : [];
+  const moreTotal = extraCars.reduce((sum, c) => sum + moreCarCharge(c, carFleet, pickTime, retTime).amount, 0);
+  const total = hireTotal + coverTotal + fee + moreTotal;
   const paidText = paidSoFar.replace(/,/g, "").trim();
   const paidAmount = paid ? total : /^\d+$/.test(paidText) ? Number(paidText) : 0;
   const balance = Math.max(0, total - paidAmount);
@@ -169,6 +176,14 @@ export default function DeskAddBooking({
     }
     if (!paid && paidAmount > total) {
       return setError("The amount paid so far cannot be more than the total of " + ksh(total) + ".");
+    }
+    for (const [i, car] of extraCars.map((c, n) => [n, c] as const)) {
+      const label = "car " + (i + 2);
+      if (!car.vehicleId) return setError("Choose " + label + ", or remove it.");
+      if (!car.pickup || !car.returnOn || car.returnOn < car.pickup || car.pickup < pickup || car.returnOn > returnOn) {
+        return setError("Choose days for " + label + " within the booking's dates.");
+      }
+      if (!moreCarCharge(car, carFleet, pickTime, retTime).valid) return setError("Enter the charge for " + label + " in whole shillings (0 if it's free).");
     }
     if (insurer && insurer.company.trim().length < 2) return setError("Enter the insurance company's name, or untick Booked by an insurance company.");
     if (!terms) return setError("Tick the box to confirm the driver requirements were explained.");
@@ -207,6 +222,14 @@ export default function DeskAddBooking({
           staffNote,
           terms,
           vehicleId: plate,
+          moreCars: extraCars.map((c) => ({
+            vehicleId: c.vehicleId,
+            pickup: c.pickup,
+            returnOn: c.returnOn,
+            pickTime,
+            retTime,
+            charge: moreCarCharge(c, carFleet, pickTime, retTime).text,
+          })),
           approveOverlap: plate !== "" && clashesFor(plate, pickup, returnOn, holds).length > 0 && approveOverlap,
           overlapNote,
         }),
@@ -318,7 +341,19 @@ export default function DeskAddBooking({
           </p>
         </div>
       </div>
-
+      <DeskMoreCars
+        on={multi}
+        onToggle={setMulti}
+        cars={moreCars}
+        onChange={setMoreCars}
+        fleet={carFleet}
+        holds={holds}
+        pickup={pickup}
+        returnOn={returnOn}
+        pickTime={pickTime}
+        retTime={retTime}
+        mainPlate={plate}
+      />
     </>
   );
   const placesBlock = (
@@ -580,7 +615,8 @@ export default function DeskAddBooking({
               <strong>{model?.name}</strong> · {plural(days, "day")} · hire {ksh(hireTotal)}
               {rateTyped && rateValid ? " (custom " + ksh(dayRate) + "/day)" : ""}
               {coverTotal ? " + cover " + ksh(coverTotal) : ""}
-              {usesAddress ? " + delivery " + ksh(fee) : ""} = <strong>{ksh(total)}</strong>
+              {usesAddress ? " + delivery " + ksh(fee) : ""}
+              {extraCars.length ? " + " + extraCars.length + " more car" + (extraCars.length === 1 ? "" : "s") + " " + ksh(moreTotal) : ""} = <strong>{ksh(total)}</strong>
               {paidAmount > 0 && (
                 <span className="block">
                   Paid so far {ksh(paidAmount)} · <strong>Balance {ksh(balance)}</strong>

@@ -286,6 +286,11 @@ export default function HireDesk() {
   const [after, setAfter] = useState(1);
   const [type, setType] = useState<(typeof TYPES)[number]["id"]>("all");
   const [hideIdle, setHideIdle] = useState(true);
+  // Zoomed out (Homer, 15 Dec 2026): smaller rows so more vehicles fit on the screen. Always opens at the standard size.
+  const [zoomedOut, setZoomedOut] = useState(false);
+  const Z = zoomedOut
+    ? { bar: 15, gapMulti: 5, gapOne: 2, top: 2, buffer: 3, handover: 3, col: 180, font: 10 }
+    : { bar: 30, gapMulti: 12, gapOne: 4, top: 6, buffer: 8, handover: 6, col: 200, font: 13 };
   const [calQuery, setCalQuery] = useState("");
   const [tableFilter, setTableFilter] = useState<(typeof TABLE_FILTERS)[number]["id"]>("pending");
   // Where the booking was made (Homer, 8 Dec 2026): on the website, or added on the back end (the desk).
@@ -1392,6 +1397,16 @@ export default function HireDesk() {
                 >
                   {hideIdle ? "Show idle vehicles" : "Hide idle vehicles"}
                 </button>
+                <button
+                  type="button"
+                  data-calendar-zoom={zoomedOut ? "out" : "standard"}
+                  aria-pressed={zoomedOut}
+                  title={zoomedOut ? "Back to the standard size" : "Make the rows smaller to see more vehicles at once"}
+                  onClick={() => setZoomedOut((v) => !v)}
+                  className={pill + (zoomedOut ? " bg-[#171717] text-white" : " bg-white text-[#171717]")}
+                >
+                  {zoomedOut ? "+ Standard size" : "− Zoom out"}
+                </button>
                 <span className="text-[13px] text-[#595959]">
                   {hideIdle && idleCount > 0
                     ? plural(idleCount, "vehicle") + " with nothing booked in this period " + (idleCount === 1 ? "is" : "are") + " hidden."
@@ -1422,17 +1437,18 @@ export default function HireDesk() {
                     ref={calScroll.headerRef}
                     title="Scroll the mouse wheel here, or drag the calendar, to move through the days"
                     className="grid border-b border-[#dadce0] bg-white"
-                    style={{ gridTemplateColumns: "200px minmax(0, 1fr)" }}
+                    style={{ gridTemplateColumns: Z.col + "px minmax(0, 1fr)" }}
                   >
                     <div className="self-end px-2.5 pb-2 text-[13px] font-bold">Vehicle</div>
                     <div className="grid" style={{ gridTemplateColumns: "repeat(" + WIN + ", minmax(0, 1fr))" }}>
                       {calDays.map((day) => (
-                        <div key={day.n} className="pb-2 pt-1.5 text-center leading-tight">
+                        <div key={day.n} className={(zoomedOut ? "pb-1 pt-1.5" : "pb-2 pt-1.5") + " text-center leading-tight"}>
                           <span className="block min-h-[15px] text-xs text-[#70757a]">{day.mon}</span>
                           <span className="block text-xs text-[#70757a]">{day.dow}</span>
                           <strong
                             className={
-                              "mt-0.5 inline-grid h-7 w-7 place-items-center rounded-full text-[13px] " +
+                              "mt-0.5 inline-grid place-items-center rounded-full " +
+                              (zoomedOut ? "h-5 w-5 text-[11px] " : "h-7 w-7 text-[13px] ") +
                               (day.today ? "bg-[#1a73e8] text-white" : "")
                             }
                           >
@@ -1446,18 +1462,27 @@ export default function HireDesk() {
                     <div
                       key={vehicle.id}
                       className="grid border-b border-[#dadce0] bg-white last:border-b-0"
-                      style={{ gridTemplateColumns: "200px minmax(0, 1fr)" }}
+                      style={{ gridTemplateColumns: Z.col + "px minmax(0, 1fr)" }}
                     >
-                      <div className="flex flex-col justify-center border-r border-[#dadce0] px-2.5 py-1.5 text-sm leading-tight">
-                        <strong>{vehicle.make || vehicle.model}</strong>
-                        <span className="text-xs text-[#595959]">{vehicle.plate}</span>
+                      <div
+                        className={
+                          "flex border-r border-[#dadce0] px-2.5 leading-tight " +
+                          (zoomedOut
+                            ? "min-w-0 flex-row items-center gap-x-1.5 overflow-hidden whitespace-nowrap py-0 text-[10px]"
+                            : "flex-col justify-center py-1.5 text-sm")
+                        }
+                      >
+                        <strong className={zoomedOut ? "truncate" : ""}>{vehicle.make || vehicle.model}</strong>
+                        <span className={(zoomedOut ? "flex-none text-[10px]" : "text-xs") + " text-[#595959]"}>{vehicle.plate}</span>
                       </div>
                       <div
-                        className="relative grid py-1.5"
+                        className="relative grid"
                         style={{
                           gridTemplateColumns: "repeat(" + WIN + ", minmax(0, 1fr))",
-                          gridTemplateRows: "30px ".repeat(lanes) + "8px",
-                          rowGap: lanes > 1 ? "12px" : "4px",
+                          paddingTop: Z.top,
+                          paddingBottom: Z.top,
+                          gridTemplateRows: (Z.bar + "px ").repeat(lanes) + Z.buffer + "px",
+                          rowGap: (lanes > 1 ? Z.gapMulti : Z.gapOne) + "px",
                           backgroundImage:
                             "linear-gradient(to right, #eef0f2 1px, transparent 1px)" +
                             (T >= first && T <= lastCol ? ", linear-gradient(rgba(26,115,232,0.08), rgba(26,115,232,0.08))" : ""),
@@ -1469,7 +1494,7 @@ export default function HireDesk() {
                       >
                         {mine.flatMap((booking) => {
                           const { s: start, e: end } = bar[booking.id] || barSpan(booking);
-                          const gap = lanes > 1 ? 12 : 4;
+                          const gap = lanes > 1 ? Z.gapMulti : Z.gapOne;
                           const fullyPaid = balanceOf(booking) === 0 && (booking.status === "confirmed" || booking.amountPaid > 0);
                           const partPaid = !fullyPaid && booking.amountPaid > 0;
                           const insurerOwes = Boolean(booking.insurer) && !(fullyPaid && booking.status === "confirmed");
@@ -1482,7 +1507,7 @@ export default function HireDesk() {
                               <div
                                 key={booking.id + "h"}
                                 className="absolute min-w-0 px-px"
-                                style={{ top: 6 + (lane[booking.id] || 0) * (30 + gap), left: hire.left, width: hire.width }}
+                                style={{ top: Z.top + (lane[booking.id] || 0) * (Z.bar + gap), left: hire.left, width: hire.width }}
                               >
                                 <button
                                   type="button"
@@ -1492,8 +1517,11 @@ export default function HireDesk() {
                                   onMouseLeave={() => setHover(null)}
                                   onFocus={(event) => showHover(booking.id, event.currentTarget)}
                                   onBlur={() => setHover(null)}
-                                  className="block h-[30px] w-full cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap rounded-md border-0 px-2 text-left text-[13px] font-bold leading-[30px]"
+                                  className={"block w-full cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap border-0 text-left font-bold " + (zoomedOut ? "rounded px-1.5" : "rounded-md px-2")}
                                   style={{
+                                    height: Z.bar,
+                                    lineHeight: Z.bar + "px",
+                                    fontSize: Z.font,
                                     background: pal.bg,
                                     color: pal.fg,
                                     boxShadow: selectedId === booking.id ? "0 0 0 2px #1a73e8" : "none",
@@ -1515,8 +1543,8 @@ export default function HireDesk() {
                               <div
                                 key={booking.id + "p"}
                                 title={"Prep before hire for " + booking.customerName + ", " + bufferWhen(num(booking.pickup) - before, before)}
-                                className="absolute h-2 rounded border-x-2 border-white"
-                                style={{ top: 6 + lanes * (30 + gap), left: prep.left, width: prep.width, background: BUFFER }}
+                                className="absolute rounded border-x-2 border-white"
+                                style={{ top: Z.top + lanes * (Z.bar + gap), height: Z.buffer, left: prep.left, width: prep.width, background: BUFFER }}
                               />,
                             );
                           }
@@ -1527,8 +1555,8 @@ export default function HireDesk() {
                               <div
                                 key={booking.id + "c"}
                                 title={"Clean and service after " + booking.customerName + ", " + bufferWhen(cleanFrom, after)}
-                                className="absolute h-2 rounded border-x-2 border-white"
-                                style={{ top: 6 + lanes * (30 + gap), left: clean.left, width: clean.width, background: BUFFER }}
+                                className="absolute rounded border-x-2 border-white"
+                                style={{ top: Z.top + lanes * (Z.bar + gap), height: Z.buffer, left: clean.left, width: clean.width, background: BUFFER }}
                               />,
                             );
                           }
@@ -1544,8 +1572,9 @@ export default function HireDesk() {
                             <div
                               key={"handover" + h.lane + "-" + h.at + "-" + h.end}
                               title={h.title + ", " + bufferWhen(h.at, len)}
-                              className="absolute h-1.5 rounded border-x-2 border-white"
-                              style={{ top: 6 + h.lane * 42 - 9, left: box.left, width: box.width, background: BUFFER }}
+                              className="absolute rounded border-x-2 border-white"
+                              // Midway in the gap above its lane (standard size: 6 + lane × 42 − 9, as before).
+                              style={{ top: Z.top + h.lane * (Z.bar + Z.gapMulti) - Z.gapMulti / 2 - Z.handover / 2, height: Z.handover, left: box.left, width: box.width, background: BUFFER }}
                             />
                           );
                         })}

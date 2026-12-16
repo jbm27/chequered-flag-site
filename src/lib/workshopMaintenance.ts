@@ -282,7 +282,8 @@ export async function fleetMaintenanceCost(from: string, to: string): Promise<Fl
 }
 
 // Workshop ("ws") days for the performance report (Homer, 8 Dec 2026): each day from the job's date in to its
-// date out. A job still open counts up to today; a job with no date out that looks finished counts its first day only.
+// date out (the day the workshop released the car). A job still open counts up to today; a job with no date out that
+// looks finished counts its first day only; a cancelled job does not count.
 const FINISHED = /complete|closed|invoic|collect|done|paid|released/i;
 
 function isoDay(value: string | null) {
@@ -299,6 +300,8 @@ export function workshopDaysInPeriod(history: WorkshopHistory, from: string, to:
   const jobs = history.state === "record" ? history.jobs : [];
   const days = new Set<string>();
   for (const job of jobs) {
+    // A cancelled job card was never work on the car (Homer, 16 Dec 2026: it used to count up to today).
+    if (job.status && /cancel/i.test(job.status)) continue;
     const start = isoDay(job.dateIn);
     if (!start) continue;
     let end = isoDay(job.dateOut);

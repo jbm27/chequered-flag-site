@@ -51,7 +51,7 @@ const FLEET_LIST: Omit<FleetVehicle, "make">[] = [
   { id: "v13", model: "Toyota NZE", plate: "KBS 446X", category: "saloon", seats: 5, rate: 3500, addon: 1500 },
   { id: "v14", model: "Toyota NZE", plate: "KBU 602S", category: "saloon", seats: 5, rate: 3500, addon: 1500 },
   { id: "v15", model: "Toyota NZE", plate: "KBW 597Z", category: "saloon", seats: 5, rate: 3500, addon: 1500 },
-  { id: "v16", model: "Nissan Bluebird", plate: "KCC 985R", category: "saloon", seats: 5, rate: 3500, addon: 1500 },
+  { id: "v16", model: "Nissan Bluebird", plate: "KCD 985R", category: "saloon", seats: 5, rate: 3500, addon: 1500 },
   { id: "v17", model: "Nissan Bluebird", plate: "KCC 874Y", category: "saloon", seats: 5, rate: 3500, addon: 1500 },
   { id: "v18", model: "Nissan Bluebird", plate: "KCE 254P", category: "saloon", seats: 5, rate: 3500, addon: 1500 },
   { id: "v19", model: "Nissan Bluebird", plate: "KCF 964M", category: "saloon", seats: 5, rate: 3500, addon: 1500 },

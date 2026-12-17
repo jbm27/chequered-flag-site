@@ -41,6 +41,7 @@ type FleetRow = {
   category: "saloon" | "suv" | "4x4";
   rate?: number;
   addon?: number;
+  workshop?: { inWorkshop: boolean } | null; // from the workshop app
 };
 
 const input = "h-10 w-full min-w-0 rounded-lg border border-[#c8c8c8] bg-white px-3 text-sm text-[#171717]";
@@ -309,7 +310,9 @@ export default function DeskAddBooking({
           <DeskPlateChoice
             idPrefix="nb"
             label="Number plate (optional)"
-            vehicles={fleet.filter((v) => model.ids.includes(v.id)).map((v) => ({ id: v.id, plate: v.plate || v.id, model: v.make }))}
+            vehicles={fleet
+              .filter((v) => model.ids.includes(v.id))
+              .map((v) => ({ id: v.id, plate: v.plate || v.id, model: v.make, inWorkshop: Boolean(v.workshop?.inWorkshop) }))}
             pickup={pickup}
             returnOn={returnOn}
             holds={holds}

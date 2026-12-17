@@ -19,7 +19,7 @@ export const VEHICLE_RECORDS: Record<string, { year: number | null; km: number |
   v13: { year: 2005, km: 254534 }, // KBS 446X
   v14: { year: 2005, km: 256235 }, // KBU 602S
   v15: { year: 2006, km: 251046 }, // KBW 597Z
-  v16: { year: 2008, km: 177785 }, // KCC 985R
+  v16: { year: 2008, km: 177785 }, // KCD 985R
   v17: { year: 2008, km: 222238 }, // KCC 874Y
   v18: { year: 2008, km: 192651 }, // KCE 254P
   v19: { year: 2008, km: 162739 }, // KCF 964M

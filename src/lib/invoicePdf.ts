@@ -5,7 +5,7 @@
 import { assemblePdf, escape, widthOf, wrap } from "./bookingPdf";
 import { COMPANY, CONTACT, PAYMENT } from "./contact";
 import type { DocImage } from "./documents";
-import { insurerAuthorised, invoiceDueDate, ksh, todayNairobi, type StaffBooking } from "./hire";
+import { daysChargedLabel, insurerAuthorised, invoiceDueDate, ksh, todayNairobi, type StaffBooking } from "./hire";
 
 const PAGE_W = 595.28;
 const PAGE_H = 841.89;
@@ -53,9 +53,14 @@ function dayMonth(iso: string) {
 export function invoiceFromBooking(booking: StaffBooking, make: string, logo?: DocImage | null, kind: "final" | "proforma" = "final"): InvoiceData {
   const proforma = kind === "proforma";
   const lines: InvoiceLine[] = [];
-  const days = Math.max(1, booking.days);
+  // Fewer or more days charged than the car was out (Homer, 21 Dec 2026): the charged days are the quantity.
+  const charged = (out: number, dc: StaffBooking["daysCharged"]) =>
+    dc && dc.days !== out ? ", " + daysChargedLabel(dc.days, out) + (dc.note ? " (" + dc.note + ")" : "") : "";
+  const days = Math.max(1, booking.daysCharged?.days || booking.days);
   lines.push({
-    description: "Car rental, " + make + " (" + dayMonth(booking.pickup) + " " + booking.pickTime + " to " + dayMonth(booking.returnOn) + " " + booking.retTime + ")",
+    description:
+      "Car rental, " + make + " (" + dayMonth(booking.pickup) + " " + booking.pickTime + " to " + dayMonth(booking.returnOn) + " " + booking.retTime + ")" +
+      charged(booking.days, booking.daysCharged),
     qty: days.toFixed(1),
     unit: ksh(exVat(booking.hireTotal / days)),
     amount: ksh(exVat(booking.hireTotal)),
@@ -64,11 +69,11 @@ export function invoiceFromBooking(booking: StaffBooking, make: string, logo?: D
   const extras = booking.extraVehicles || [];
   if (extras.length && booking.plate) lines[0].description = lines[0].description.replace("Car rental, " + make, "Car rental, " + make + " " + booking.plate);
   for (const extra of extras) {
-    const n = Math.max(1, extra.days);
+    const n = Math.max(1, extra.daysCharged?.days || extra.days);
     lines.push({
       description:
         (extra.kind === "replacement" ? "Replacement car, " : "Extra car, ") + extra.make + (extra.plate ? " " + extra.plate : "") + " (" + dayMonth(extra.pickup) + " " + extra.pickTime + " to " +
-        dayMonth(extra.returnOn) + " " + extra.retTime + ")" + (extra.note && !/^Added by /.test(extra.note) ? ", " + extra.note.replace(/ · Added by .*$/, "") : ""),
+        dayMonth(extra.returnOn) + " " + extra.retTime + ")" + charged(extra.days, extra.daysCharged) + (extra.note && !/^Added by /.test(extra.note) ? ", " + extra.note.replace(/ · Added by .*$/, "") : ""),
       qty: n.toFixed(1),
       unit: ksh(exVat(extra.charge / n)),
       amount: ksh(exVat(extra.charge)),

@@ -764,7 +764,7 @@ export type ExtraVehicle = {
 
 // Fewer or more days charged than the car was out (Homer, 21 Dec 2026), for example when an insurance company pays for
 // fewer days, or extra days are agreed. The hire and waiver charges are already adjusted pro rata.
-export type DaysCharged = { days: number; note: string; by: string; at: string };
+export type DaysCharged = { days: number; note: string; by: string; at: string; full?: number }; // full: what every day costs
 // Fewer days (e.g. the insurer pays 7 of 10) or more days (e.g. an agreed extension) than the car was out.
 export function daysChargedLabel(charged: number, out: number) {
   return charged < out ? charged + " of " + out + " days charged" : charged + " days charged (car out " + (out === 1 ? "1 day" : out + " days") + ")";

@@ -1412,7 +1412,7 @@ function mapDaysCharged(raw: unknown): DaysCharged | null {
   const v = raw as Record<string, unknown>;
   const days = Number(v.days);
   if (!Number.isInteger(days) || days < 1) return null;
-  return { days, note: String(v.note || ""), by: String(v.by || ""), at: String(v.at || "") };
+  return { days, note: String(v.note || ""), by: String(v.by || ""), at: String(v.at || ""), full: Number(v.fullHire || 0) + Number(v.fullInsurance || 0) };
 }
 
 function mapStaff(row: Record<string, unknown>): StaffBooking {

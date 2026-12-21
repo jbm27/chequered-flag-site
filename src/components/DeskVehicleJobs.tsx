@@ -44,7 +44,9 @@ const daysText = (n: number) => (n === 1 ? "1 day" : n + " days");
 
 // Days charged (Homer, 21 Dec 2026): when the client, often an insurance company, pays for fewer days than the car
 // was out. Changes the charge, the booking's total and its invoice (a new version if it has a number).
-function DaysCharged({ job, canEdit, onDone }: { job: VehicleJob; canEdit: boolean; onDone: (message: string) => void }) {
+// Also shown on a booking selected on the booking calendar (Homer, 21 Dec 2026).
+export type DaysChargedJob = Pick<VehicleJob, "bookingId" | "reference" | "days" | "status" | "charge" | "fullCharge" | "daysCharged" | "isExtra" | "insuranceJob">;
+export function DaysCharged({ job, canEdit, onDone }: { job: DaysChargedJob; canEdit: boolean; onDone: (message: string) => void }) {
   const out = Math.max(1, job.days);
   const now = job.daysCharged?.days || out;
   const [editing, setEditing] = useState(false);
@@ -100,7 +102,12 @@ function DaysCharged({ job, canEdit, onDone }: { job: VehicleJob; canEdit: boole
           {job.isExtra && <span className="block text-xs text-[#595959]">This car is on another booking: the change goes on that booking&apos;s invoice.</span>}
         </span>
         {canEdit && active && !editing && (
-          <button type="button" data-days-charged-edit onClick={() => setEditing(true)} className={btnLight}>
+          <button type="button" data-days-charged-edit onClick={() => {
+              setDays(String(now));
+              setNote(job.daysCharged?.note || "");
+              setError("");
+              setEditing(true);
+            }} className={btnLight}>
             Change days charged
           </button>
         )}

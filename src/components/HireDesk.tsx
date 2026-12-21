@@ -8,7 +8,7 @@ import DeskExtraVehicles from "./DeskExtraVehicles";
 import DeskContract from "./DeskContract";
 import DeskVehicleEdit from "./DeskVehicleEdit";
 import DeskFleetManage, { RemoveVehicle } from "./DeskFleetManage";
-import DeskVehicleJobs from "./DeskVehicleJobs";
+import DeskVehicleJobs, { DaysCharged } from "./DeskVehicleJobs";
 import DeskMatchPayment from "./DeskMatchPayment";
 import DeskBell from "./DeskBell";
 import DeskCalendarLink from "./DeskCalendarLink";
@@ -1920,6 +1920,51 @@ export default function HireDesk() {
                     )}
                   </Row>
                   {selected.insuranceTotal > 0 && <Row label="Collision damage waiver">{ksh(selected.insuranceTotal)}</Row>}
+                  {(selected.status === "pending" || selected.status === "confirmed") && (
+                    <div data-calendar-days-charged>
+                      {/* Change the days charged here too, not only in Past jobs (Homer, 21 Dec 2026). */}
+                      {[
+                        {
+                          bookingId: selected.id,
+                          reference: selected.reference,
+                          days: selected.days,
+                          status: selected.status,
+                          charge: selected.hireTotal + selected.insuranceTotal,
+                          fullCharge: selected.daysCharged?.full || selected.hireTotal + selected.insuranceTotal,
+                          daysCharged: selected.daysCharged || null,
+                          isExtra: false,
+                          insuranceJob: Boolean(selected.insurer),
+                          label: "",
+                        },
+                        ...(selected.extraVehicles || [])
+                          .filter((x) => x.kind === "extra" || x.charge > 0 || x.daysCharged)
+                          .map((x) => ({
+                            bookingId: x.id,
+                            reference: selected.reference,
+                            days: x.days,
+                            status: selected.status,
+                            charge: x.charge,
+                            fullCharge: x.daysCharged?.full || x.charge,
+                            daysCharged: x.daysCharged || null,
+                            isExtra: false, // already on this booking's invoice
+                            insuranceJob: Boolean(selected.insurer),
+                            label: (x.kind === "extra" ? "Extra car " : "Replacement car ") + x.plate,
+                          })),
+                      ].map((job) => (
+                        <div key={job.bookingId}>
+                          {job.label && <p className="mt-2 text-xs font-bold text-[#595959]">{job.label}</p>}
+                          <DaysCharged
+                            job={job}
+                            canEdit={canSetInvoiceNumbers(signedIn)}
+                            onDone={async (message) => {
+                              setNotice(message);
+                              await loadBookings();
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <Row label="Delivery">
                     {selected.deliveryManual || selected.deliveryFee === null
                       ? "To be set"

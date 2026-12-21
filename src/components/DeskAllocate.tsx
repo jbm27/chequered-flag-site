@@ -16,11 +16,13 @@ export default function DeskAllocate({
   fleet,
   holds,
   onSaved,
+  canOverrideWorkshop = false,
 }: {
   booking: StaffBooking;
   fleet: DeskVehicle[];
   holds: StaffBooking[];
   onSaved: (message: string) => void;
+  canOverrideWorkshop?: boolean; // Homer, James and Joyce: may use a car the workshop hasn't released yet
 }) {
   const [open, setOpen] = useState(false);
   const [choice, setChoice] = useState(booking.vehicleId || "");
@@ -29,13 +31,15 @@ export default function DeskAllocate({
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [useAnyway, setUseAnyway] = useState(false);
+  const [shopNote, setShopNote] = useState("");
 
   if (booking.status !== "pending" && booking.status !== "confirmed") return null;
 
   const current = fleet.find((v) => v.id === booking.vehicleId) || fleet.find((v) => v.model === booking.model);
   const vehicles = fleet
     .filter((v) => current && v.category === current.category)
-    .map((v) => ({ id: v.id, plate: v.plate, model: v.make || v.model }));
+    .map((v) => ({ id: v.id, plate: v.plate, model: v.make || v.model, inWorkshop: Boolean(v.workshop?.inWorkshop) }));
   const clashes = clashesFor(choice, booking.pickup, booking.returnOn, holds, booking.id);
   // A swap works when exactly one booking is on the chosen plate and it fits on this booking's vehicle.
   const swapOther = clashes.length === 1 && booking.vehicleId ? clashes[0] : null;
@@ -44,11 +48,20 @@ export default function DeskAllocate({
       ? clashesFor(booking.vehicleId, swapOther.pickup, swapOther.returnOn, holds, swapOther.id).every((b) => b.id === booking.id)
       : false;
   const swap = swapOther && swapFits ? { other: swapOther, toPlate: fleet.find((v) => v.id === booking.vehicleId)?.plate || "" } : null;
+  // The chosen car is still in the workshop (from the workshop app).
+  const shop = fleet.find((v) => v.id === choice)?.workshop;
+  const inShop = Boolean(shop?.inWorkshop);
+  const shopJobs = (shop?.jobs || []).map((j) => j.jobNumber).filter(Boolean).join(", ");
 
   async function save() {
     setError("");
     if (!choice) return setError("Choose a number plate.");
-    if (choice === booking.vehicleId && !clashes.length) return setOpen(false);
+    if (choice === booking.vehicleId && !clashes.length && !inShop) return setOpen(false);
+    if (inShop && !canOverrideWorkshop) {
+      return setError("This car is still in the workshop. Only Homer, James or Joyce can use it before the workshop releases it.");
+    }
+    if (inShop && !useAnyway) return setError("Tick 'Use it anyway' to use a car that's still in the workshop.");
+    if (inShop && shopNote.trim().length < 3) return setError("Add a short reason for using it while it's in the workshop.");
     const swapping = Boolean(swap && swapChosen);
     if (clashes.length && !approve && !swapping) {
       return setError(swap ? "Tick 'Swap plates' or 'Approve this overlap' to use a plate that is already booked." : "Tick 'Approve this overlap' to use a plate that is already booked.");
@@ -65,6 +78,8 @@ export default function DeskAllocate({
           approveOverlap: clashes.length > 0 && !swapping && approve,
           overlapNote: note,
           swapWith: swapping && swap ? swap.other.id : "",
+          approveWorkshop: inShop && useAnyway,
+          workshopNote: inShop ? shopNote : "",
         }),
       });
       const body = await response.json();
@@ -91,6 +106,8 @@ export default function DeskAllocate({
           setSwapChosen(false);
           setNote("");
           setError("");
+          setUseAnyway(false);
+          setShopNote("");
           setOpen(true);
         }}
         className="mt-1 inline-flex min-h-[32px] items-center rounded-lg border border-[#dadce0] bg-white px-2.5 text-[13px] font-bold hover:bg-[#f5f5f3]"
@@ -121,6 +138,32 @@ export default function DeskAllocate({
         swapChosen={swapChosen}
         onSwapChosen={setSwapChosen}
       />
+      {inShop && (
+        <div className="mt-2 rounded-md border border-[#f5b971] bg-[#fff4e5] px-2.5 py-2 text-[13px] text-[#8a4b00]">
+          <p className="font-bold">
+            This car is still in the workshop{shopJobs ? " (" + shopJobs + ")" : ""}.
+          </p>
+          {canOverrideWorkshop ? (
+            <>
+              <label className="mt-1.5 flex items-center gap-2">
+                <input type="checkbox" checked={useAnyway} onChange={(e) => { setUseAnyway(e.target.checked); setError(""); }} className="h-4 w-4" />
+                Use it anyway (I&apos;ve checked it&apos;s ready)
+              </label>
+              {useAnyway && (
+                <input
+                  value={shopNote}
+                  onChange={(e) => setShopNote(e.target.value)}
+                  placeholder="Reason, e.g. work finished, workshop to release it later"
+                  maxLength={200}
+                  className="mt-1.5 w-full rounded-md border border-[#dadce0] bg-white px-2 py-1.5 text-[13px] text-[#171717]"
+                />
+              )}
+            </>
+          ) : (
+            <p className="mt-1">It can be hired once the workshop releases it. Only Homer, James or Joyce can use it before then.</p>
+          )}
+        </div>
+      )}
       {error && (
         <p role="alert" className="mt-1.5 text-[13px] font-bold text-[#a50e0e]">
           {error}

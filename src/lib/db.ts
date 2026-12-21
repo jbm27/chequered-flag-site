@@ -3194,6 +3194,177 @@ export async function setDaysCharged(raw: { bookingId?: unknown; days?: unknown;
   }
 }
 
+// Move a job's dates from the job card (Homer, 21 Dec 2026): Past jobs or the booking selected on the calendar.
+// The car stays the same. A clash with another booking on that car is flagged; moving onto it anyway needs a
+// reason (an approved overlap, as when choosing a plate). Moving a main booking moves its replacement and extra
+// cars by the same number of days. Same length: the charge stays; a different length: the charge changes per day
+// (and a change to the days charged is cleared). check: work it out and report clashes without saving.
+export type MoveClash = { reference: string; customerName: string; plate: string; pickup: string; returnOn: string; pickTime: string; retTime: string };
+export async function moveJobDates(
+  raw: { bookingId?: unknown; pickup?: unknown; returnOn?: unknown; pickTime?: unknown; retTime?: unknown; approve?: unknown; note?: unknown; check?: unknown },
+  by: string,
+) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const bookingId = String(raw.bookingId ?? "");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That job was not found.", 404);
+  const pickup = String(raw.pickup ?? "").trim();
+  const returnOn = String(raw.returnOn ?? "").trim();
+  const pickTime = String(raw.pickTime ?? "").trim();
+  const retTime = String(raw.retTime ?? "").trim();
+  if (dayNumber(pickup) === null || dayNumber(returnOn) === null) throw staffError("Enter the pick-up and return dates.", 400);
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(pickTime) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(retTime)) throw staffError("Enter the pick-up and return times.", 400);
+  if (returnOn < pickup || (returnOn === pickup && retTime <= pickTime)) throw staffError("The return must be after the pick-up.", 400);
+  const days = hireDays(pickup, returnOn, pickTime, retTime);
+  if (days > 366) throw staffError("A hire can be 366 days at most.", 400);
+  const check = raw.check === true;
+  const approve = raw.approve === true;
+  const note = String(raw.note ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    type Row = {
+      id: string; reference: string; parent_id: string | null; status: string; vehicle_id: string | null; customer_name: string;
+      pickup_on: string; return_on: string; pickup_time: string; return_time: string; days: number;
+      hire_total: number; insurance_total: number; days_charged: unknown;
+    };
+    const cols = `id::text, reference, parent_id::text, status, vehicle_id, customer_name, pickup_on::text, return_on::text,
+                  LEFT(pickup_time::text, 5) AS pickup_time, LEFT(return_time::text, 5) AS return_time, days, hire_total, insurance_total, days_charged`;
+    const row = (await client.query<Row>(`SELECT ${cols} FROM bookings WHERE id = $1 FOR UPDATE`, [bookingId])).rows[0];
+    if (!row) throw staffError("That job was not found.", 404);
+    if (row.status !== "pending" && row.status !== "confirmed") throw staffError("Only held or paid hires can be moved.", 409);
+    if (pickup === row.pickup_on && returnOn === row.return_on && pickTime === row.pickup_time && retTime === row.return_time) {
+      throw staffError("Those are the dates it has already.", 400);
+    }
+    const shift = (dayNumber(pickup) as number) - (dayNumber(row.pickup_on) as number);
+    // The rows that move: this one, and for a main booking its other cars (by the same number of days).
+    const moves: { row: Row; pickup: string; returnOn: string; pickTime: string; retTime: string }[] = [{ row, pickup, returnOn, pickTime, retTime }];
+    const short = (d: string) => formatDayShort(d);
+    if (row.parent_id) {
+      const parent = (await client.query<{ pickup_on: string; return_on: string }>(`SELECT pickup_on::text, return_on::text FROM bookings WHERE id = $1 FOR UPDATE`, [row.parent_id])).rows[0];
+      if (parent && (pickup < parent.pickup_on || returnOn > parent.return_on)) {
+        throw staffError("This car must be used within its booking's hire (" + short(parent.pickup_on) + " to " + short(parent.return_on) + "). Move the main booking's dates first.", 400);
+      }
+    } else {
+      const others = await client.query<Row>(`SELECT ${cols} FROM bookings WHERE parent_id = $1 AND status <> 'cancelled' FOR UPDATE`, [bookingId]);
+      for (const x of others.rows) {
+        const xp = shift ? addDays(x.pickup_on, shift) : x.pickup_on;
+        const xr = shift ? addDays(x.return_on, shift) : x.return_on;
+        if (xp < pickup || xr > returnOn) {
+          throw staffError(
+            "The " + (x.reference || "other car") + " car (" + short(xp) + " to " + short(xr) + ") would be outside the new dates. Change or remove that car first.",
+            400,
+          );
+        }
+        if (shift) moves.push({ row: x, pickup: xp, returnOn: xr, pickTime: x.pickup_time, retTime: x.return_time });
+      }
+    }
+    // Clashes: other held or paid bookings on the same car over the new dates (not this booking's own cars).
+    const clashes: MoveClash[] = [];
+    const clashedIds = new Set<string>();
+    const moving = moves.map((m) => m.row.id);
+    for (const m of moves) {
+      if (!m.row.vehicle_id) continue;
+      const found = await client.query<{ reference: string; customer_name: string; pickup_on: string; return_on: string; pickup_time: string; return_time: string }>(
+        `SELECT reference, customer_name, pickup_on::text, return_on::text, LEFT(pickup_time::text, 5) AS pickup_time, LEFT(return_time::text, 5) AS return_time
+         FROM bookings
+         WHERE vehicle_id = $1 AND NOT (id = ANY($2::uuid[])) AND status IN ('pending', 'confirmed')
+           AND pickup_on < $4::date
+           AND $3::date < CASE WHEN return_on > pickup_on THEN return_on ELSE pickup_on + 1 END
+         ORDER BY pickup_on`,
+        [m.row.vehicle_id, moving, m.pickup, exclusiveEnd(m.pickup, m.returnOn)],
+      );
+      const plate = vehicleById(m.row.vehicle_id)?.plate || "";
+      if (found.rows.length) clashedIds.add(m.row.id);
+      for (const c of found.rows) {
+        clashes.push({ reference: c.reference, customerName: c.customer_name, plate, pickup: c.pickup_on, returnOn: c.return_on, pickTime: c.pickup_time, retTime: c.return_time });
+      }
+    }
+    // The charge for this car: the same for the same length; otherwise the same price per day.
+    const out = Math.max(1, Number(row.days));
+    const saved = (row.days_charged && typeof row.days_charged === "object" ? row.days_charged : null) as Record<string, unknown> | null;
+    const sameLength = days === out;
+    const fullHire = saved ? Number(saved.fullHire) : Number(row.hire_total);
+    const fullInsurance = saved ? Number(saved.fullInsurance) : Number(row.insurance_total);
+    const hire = sameLength ? Number(row.hire_total) : Math.round((fullHire * days) / out);
+    const insurance = sameLength ? Number(row.insurance_total) : Math.round((fullInsurance * days) / out);
+    const delta = hire + insurance - Number(row.hire_total) - Number(row.insurance_total);
+    const result = {
+      ok: true,
+      reference: row.reference,
+      days,
+      was: out,
+      charge: hire + insurance,
+      chargeWas: Number(row.hire_total) + Number(row.insurance_total),
+      clearsDaysCharged: Boolean(saved) && !sameLength,
+      carsMoved: moves.length - 1,
+      clashes,
+      total: null as number | null,
+    };
+    if (check) {
+      await client.query("ROLLBACK");
+      return result;
+    }
+    if (clashes.length && !approve) {
+      throw staffError("Those dates overlap " + clashes.map((c) => c.reference).join(", ") + ". Tick \"Move it anyway\" and give a reason to overlap.", 409);
+    }
+    if (clashes.length && note.length < 3) throw staffError("Add a short reason for the overlap.", 400);
+    const target = row.parent_id || bookingId;
+    const m = (await client.query<{ total_due: number; amount_paid: number; discount: number; delivery_fee: number | null }>(
+      `SELECT total_due, amount_paid, discount, delivery_fee FROM bookings WHERE id = $1 FOR UPDATE`,
+      [target],
+    )).rows[0];
+    const newTotal = Number(m.total_due) + delta;
+    if (!row.parent_id && Number(m.discount || 0) > hire + insurance + Number(m.delivery_fee || 0)) {
+      throw staffError("The discount of " + ksh(Number(m.discount)) + " is more than the new price. Lower or remove the discount first.", 400);
+    }
+    if (Number(m.amount_paid) > newTotal) {
+      throw staffError(ksh(Number(m.amount_paid)) + " has already been paid, more than the new total of " + ksh(newTotal) + ". Correct the payment first.", 400);
+    }
+    const snapshot = await invoiceSnapshot(client, target);
+    const who = by.slice(0, 60);
+    const when = (p: string, pt: string, r: string, rt: string) => short(p) + " " + pt + " – " + short(r) + " " + rt;
+    const before = when(row.pickup_on, row.pickup_time, row.return_on, row.return_time);
+    const after = when(pickup, pickTime, returnOn, retTime);
+    for (const mv of moves) {
+      const mine = mv.row.id === bookingId;
+      const mvDays = mine ? days : Number(mv.row.days);
+      await client.query(
+        `UPDATE bookings
+         SET pickup_on = $2, return_on = $3, pickup_time = $4, return_time = $5, days = $6,
+             hire_total = $7, insurance_total = $8, days_charged = CASE WHEN $9::boolean THEN days_charged ELSE NULL END,
+             overlap_approved = CASE WHEN $10::boolean THEN true ELSE overlap_approved END,
+             overlap_note = CASE WHEN $10::boolean THEN $11 ELSE overlap_note END,
+             overlap_by = CASE WHEN $10::boolean THEN $12 ELSE overlap_by END,
+             staff_note = LEFT(staff_note || $13, 500)
+         WHERE id = $1`,
+        [
+          mv.row.id, mv.pickup, mv.returnOn, mv.pickTime, mv.retTime, mvDays,
+          mine ? hire : Number(mv.row.hire_total), mine ? insurance : Number(mv.row.insurance_total),
+          !mine || sameLength, clashedIds.has(mv.row.id), note, who,
+          " · Dates moved from " + when(mv.row.pickup_on, mv.row.pickup_time, mv.row.return_on, mv.row.return_time) + " to " +
+            when(mv.pickup, mv.pickTime, mv.returnOn, mv.retTime) + " by " + who + " on " + todayNairobi() +
+            (clashedIds.has(mv.row.id) ? " (overlap approved: " + note + ")" : "") + ".",
+        ],
+      );
+    }
+    if (delta) await client.query(`UPDATE bookings SET total_due = total_due + $2 WHERE id = $1`, [target, delta]);
+    await recordInvoiceRevision(client, target, snapshot, by, [
+      (row.parent_id ? row.reference + " d" : "D") + "ates moved: " + before + " → " + after + (moves.length > 1 ? " (other cars moved with it)" : ""),
+    ]);
+    await client.query("COMMIT");
+    result.total = newTotal;
+    await syncContract(target, by, true);
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 // Staff enter or correct a job's fuel and odometer readings and notes. A mileage-in reading higher than the
 // vehicle's odometer updates the odometer (and counts as the record being updated after the hire).
 export async function saveVehicleJob(

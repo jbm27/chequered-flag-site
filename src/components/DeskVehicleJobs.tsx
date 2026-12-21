@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { daysChargedLabel } from "../lib/hire";
 import { EXTRA_KM_RATE, FUEL_LEVELS, fuelShortfall, mileageSummary, type VehicleJob } from "../lib/vehicleJobs";
 
@@ -44,8 +44,168 @@ const daysText = (n: number) => (n === 1 ? "1 day" : n + " days");
 
 // Days charged (Homer, 21 Dec 2026): when the client, often an insurance company, pays for fewer days than the car
 // was out. Changes the charge, the booking's total and its invoice (a new version if it has a number).
+type MoveCheck = {
+  days: number;
+  was: number;
+  charge: number;
+  chargeWas: number;
+  clearsDaysCharged: boolean;
+  carsMoved: number;
+  clashes: { reference: string; customerName: string; plate: string; pickup: string; returnOn: string; pickTime: string; retTime: string }[];
+  total: number | null;
+};
+const dayShort = (iso: string) =>
+  new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "short", day: "numeric", month: "short" }).format(new Date(iso + "T00:00:00Z"));
+
+// Move a job's dates from the job card (Homer, 21 Dec 2026). The car stays the same; a clash with another booking on
+// it is flagged as soon as the dates are entered, and moving onto it anyway needs a reason (an approved overlap).
+function MoveDates({ job, onCancel, onDone }: { job: DaysChargedJob; onCancel: () => void; onDone: (message: string) => void }) {
+  const [when, setWhen] = useState({ pickup: job.pickup, pickTime: job.pickTime, returnOn: job.returnOn, retTime: job.retTime });
+  const [checked, setChecked] = useState<MoveCheck | null>(null);
+  const [problem, setProblem] = useState("");
+  const [approve, setApprove] = useState(false);
+  const [note, setNote] = useState("");
+  const [saving, setSaving] = useState(false);
+  const id = (name: string) => "mv-" + job.bookingId.slice(0, 8) + "-" + name;
+  const same = when.pickup === job.pickup && when.pickTime === job.pickTime && when.returnOn === job.returnOn && when.retTime === job.retTime;
+  const send = (extra: Record<string, unknown>) =>
+    fetch("/api/hire/staff/vehicles/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "moveDates", bookingId: job.bookingId, ...when, ...extra }),
+    });
+
+  useEffect(() => {
+    setChecked(null);
+    setProblem("");
+    if (same || !when.pickup || !when.returnOn || !when.pickTime || !when.retTime) return;
+    let live = true;
+    const timer = setTimeout(async () => {
+      try {
+        const response = await send({ check: true });
+        const body = await response.json();
+        if (!live) return;
+        if (!response.ok) setProblem(body.error || "Those dates could not be checked.");
+        else setChecked(body);
+      } catch {
+        if (live) setProblem("Those dates could not be checked.");
+      }
+    }, 300);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [when.pickup, when.pickTime, when.returnOn, when.retTime]);
+
+  const clash = Boolean(checked?.clashes.length);
+  const ready = checked && !problem && (!clash || (approve && note.trim().length >= 3));
+
+  async function save() {
+    setProblem("");
+    setSaving(true);
+    try {
+      const response = await send({ approve: clash && approve, note });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || "The dates could not be moved.");
+      onDone(
+        job.reference + ": moved to " + dayShort(when.pickup) + " " + when.pickTime + " → " + dayShort(when.returnOn) + " " + when.retTime +
+          (body.carsMoved ? " (with " + (body.carsMoved === 1 ? "its other car" : "its " + body.carsMoved + " other cars") + ")" : "") +
+          (body.clashes.length ? ", overlap approved" : "") + ". " +
+          (body.total !== null ? "Booking total now " + ksh(body.total) + "; the invoice is updated." : ""),
+      );
+    } catch (err) {
+      setProblem(err instanceof Error ? err.message : "The dates could not be moved.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const field = (key: keyof typeof when, text: string, type: "date" | "time") => (
+    <div>
+      <label htmlFor={id(key)} className={label}>
+        {text}
+      </label>
+      <input
+        id={id(key)}
+        data-move={key}
+        type={type}
+        value={when[key]}
+        onChange={(e) => setWhen((w) => ({ ...w, [key]: e.target.value }))}
+        className={input}
+      />
+    </div>
+  );
+
+  return (
+    <div data-move-dates className="mt-2 grid gap-2 border-t border-[#e5e5e5] pt-2">
+      <p className="text-[13px] font-bold">Move dates</p>
+      <div className="grid gap-2 [grid-template-columns:repeat(auto-fit,minmax(130px,1fr))]">
+        {field("pickup", "Pick-up date", "date")}
+        {field("pickTime", "Pick-up time", "time")}
+        {field("returnOn", "Return date", "date")}
+        {field("retTime", "Return time", "time")}
+      </div>
+      {checked && (
+        <p data-move-summary className="text-[13px] text-[#595959]">
+          {daysText(checked.days)}
+          {checked.days !== checked.was ? " (was " + daysText(checked.was) + ")" : ", the same length"} · charge for this car{" "}
+          <strong className="text-[#171717]">{ksh(checked.charge)}</strong>
+          {checked.charge !== checked.chargeWas ? " (was " + ksh(checked.chargeWas) + ")" : " (no change)"}
+          {checked.carsMoved > 0 && " · " + (checked.carsMoved === 1 ? "its other car moves" : "its " + checked.carsMoved + " other cars move") + " with it"}
+          {checked.clearsDaysCharged && " · the change to the days charged is cleared (every day charged)"}
+        </p>
+      )}
+      {checked && !clash && (
+        <p data-move-free className="text-[13px] font-bold text-[#0d5a2a]">
+          ✓ No clash: the car is free on those dates.
+        </p>
+      )}
+      {clash && checked && (
+        <div data-move-clash role="alert" className="rounded-md border border-[#f3b4ae] bg-[#fdecea] px-2.5 py-2 text-[13px] text-[#a50e0e]">
+          <p className="font-bold">⚠ Overlaps {checked.clashes.length === 1 ? "another booking" : checked.clashes.length + " bookings"} on this car:</p>
+          <ul className="mt-1 list-disc pl-5">
+            {checked.clashes.map((c) => (
+              <li key={c.reference + c.pickup}>
+                {c.reference} · {c.customerName} · {c.plate} · {dayShort(c.pickup)} {c.pickTime} → {dayShort(c.returnOn)} {c.retTime}
+              </li>
+            ))}
+          </ul>
+          <label className="mt-2 flex items-center gap-2 font-bold text-[#171717]">
+            <input type="checkbox" data-move-approve checked={approve} onChange={(e) => setApprove(e.target.checked)} />
+            Move it anyway (approve the overlap)
+          </label>
+          {approve && (
+            <input
+              data-move-note
+              value={note}
+              maxLength={200}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="Reason, e.g. the other hire returns that morning"
+              className={input + " mt-2"}
+            />
+          )}
+        </div>
+      )}
+      {problem && (
+        <p role="alert" data-move-problem className="text-[13px] font-bold text-[#a50e0e]">
+          {problem}
+        </p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <button type="button" data-move-save onClick={save} disabled={saving || !ready} className={btnDark}>
+          {saving ? "Moving…" : "Move dates"}
+        </button>
+        <button type="button" onClick={onCancel} className={btnLight}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
 // Also shown on a booking selected on the booking calendar (Homer, 21 Dec 2026).
-export type DaysChargedJob = Pick<VehicleJob, "bookingId" | "reference" | "days" | "status" | "charge" | "fullCharge" | "daysCharged" | "isExtra" | "insuranceJob">;
+export type DaysChargedJob = Pick<VehicleJob, "bookingId" | "reference" | "days" | "status" | "pickup" | "pickTime" | "returnOn" | "retTime" | "charge" | "fullCharge" | "daysCharged" | "isExtra" | "insuranceJob">;
 export function DaysCharged({ job, canEdit, onDone }: { job: DaysChargedJob; canEdit: boolean; onDone: (message: string) => void }) {
   const out = Math.max(1, job.days);
   const now = job.daysCharged?.days || out;
@@ -54,6 +214,7 @@ export function DaysCharged({ job, canEdit, onDone }: { job: DaysChargedJob; can
   const [note, setNote] = useState(job.daysCharged?.note || "");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [moving, setMoving] = useState(false);
   const id = (name: string) => "dc-" + job.bookingId.slice(0, 8) + "-" + name;
   const n = /^\d+$/.test(days.trim()) ? Number(days.trim()) : NaN;
   const preview = Number.isFinite(n) && n >= 1 && n <= 366 ? (n === out ? job.fullCharge : Math.round((job.fullCharge * n) / out)) : null;
@@ -101,7 +262,8 @@ export function DaysCharged({ job, canEdit, onDone }: { job: DaysChargedJob; can
           )}
           {job.isExtra && <span className="block text-xs text-[#595959]">This car is on another booking: the change goes on that booking&apos;s invoice.</span>}
         </span>
-        {canEdit && active && !editing && (
+        {canEdit && active && !editing && !moving && (
+          <span className="flex flex-wrap gap-2">
           <button type="button" data-days-charged-edit onClick={() => {
               setDays(String(now));
               setNote(job.daysCharged?.note || "");
@@ -110,8 +272,13 @@ export function DaysCharged({ job, canEdit, onDone }: { job: DaysChargedJob; can
             }} className={btnLight}>
             Change days charged
           </button>
+          <button type="button" data-move-dates-edit onClick={() => setMoving(true)} className={btnLight}>
+            Move dates
+          </button>
+          </span>
         )}
       </div>
+      {moving && <MoveDates job={job} onCancel={() => setMoving(false)} onDone={(message) => { setMoving(false); onDone(message); }} />}
       {editing && (
         <div className="mt-2 grid gap-2">
           <div className="grid gap-2 [grid-template-columns:repeat(auto-fit,minmax(150px,1fr))]">

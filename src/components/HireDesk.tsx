@@ -1911,7 +1911,14 @@ export default function HireDesk() {
                 {selected.hasDocuments && <DeskDocuments booking={selected} />}
 
                 <DetailBox title="Payment">
-                  <Row label="Hire">{ksh(selected.hireTotal)}</Row>
+                  <Row label="Hire">
+                    {ksh(selected.hireTotal)}
+                    {selected.daysCharged && (
+                      <span data-detail-days-charged className="ml-1.5 text-[13px] text-[#5f4400]">
+                        ({selected.daysCharged.days} of {selected.days} days charged{selected.daysCharged.note ? ": " + selected.daysCharged.note : ""})
+                      </span>
+                    )}
+                  </Row>
                   {selected.insuranceTotal > 0 && <Row label="Collision damage waiver">{ksh(selected.insuranceTotal)}</Row>}
                   <Row label="Delivery">
                     {selected.deliveryManual || selected.deliveryFee === null
@@ -2662,6 +2669,7 @@ export default function HireDesk() {
                           <DeskVehicleJobs
                             vehicleId={vehicle.id}
                             plate={vehicle.plate}
+                            canEditDays={canSetInvoiceNumbers(signedIn)}
                             onSaved={async (text, odometerChanged) => {
                               setNotice(text);
                               if (odometerChanged) await loadBookings();

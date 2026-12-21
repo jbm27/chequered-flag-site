@@ -38,6 +38,129 @@ function chip(text: string, tone: "blue" | "amber" | "green" | "grey") {
   return <span className={"whitespace-nowrap rounded-[10px] border px-2 py-0.5 text-xs font-bold " + tones[tone]}>{text}</span>;
 }
 
+const ksh = (n: number) => "KSh " + Math.round(n).toLocaleString("en-US");
+const daysText = (n: number) => (n === 1 ? "1 day" : n + " days");
+
+// Days charged (Homer, 21 Dec 2026): when the client, often an insurance company, pays for fewer days than the car
+// was out. Changes the charge, the booking's total and its invoice (a new version if it has a number).
+function DaysCharged({ job, canEdit, onDone }: { job: VehicleJob; canEdit: boolean; onDone: (message: string) => void }) {
+  const out = Math.max(1, job.days);
+  const now = job.daysCharged?.days || out;
+  const [editing, setEditing] = useState(false);
+  const [days, setDays] = useState(String(now));
+  const [note, setNote] = useState(job.daysCharged?.note || "");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const id = (name: string) => "dc-" + job.bookingId.slice(0, 8) + "-" + name;
+  const n = /^\d+$/.test(days.trim()) ? Number(days.trim()) : NaN;
+  const preview = Number.isFinite(n) && n >= 1 && n <= out ? (n === out ? job.fullCharge : Math.round((job.fullCharge * n) / out)) : null;
+  const active = job.status === "pending" || job.status === "confirmed";
+
+  async function save(value: string) {
+    setError("");
+    setSaving(true);
+    try {
+      const response = await fetch("/api/hire/staff/vehicles/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "daysCharged", bookingId: job.bookingId, days: value, note }),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || "The days charged could not be saved.");
+      setEditing(false);
+      onDone(
+        job.reference + ": " + (body.days === body.of ? "every day charged again" : body.days + " of " + body.of + " days charged") + ", " + ksh(body.charge) +
+          (body.total !== null ? ". Booking total now " + ksh(body.total) + "; the invoice is updated." : "."),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "The days charged could not be saved.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div data-days-charged className={"mt-2 rounded-md border px-2.5 py-2 text-[13px] " + (job.daysCharged ? "border-[#f9d46b] bg-[#fef7e0]" : "border-[#e5e5e5] bg-[#fafafa]")}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span>
+          <span className="text-[#595959]">Days charged </span>
+          <strong data-days-charged-text>
+            {now} of {daysText(out)} · {ksh(job.charge)}
+          </strong>
+          {job.charge === 0 && !job.daysCharged && <span className="text-[#595959]"> (no charge)</span>}
+          {job.daysCharged && (
+            <span className="block text-xs text-[#595959]">
+              {job.daysCharged.note ? job.daysCharged.note + " · " : ""}every day would be {ksh(job.fullCharge)} · changed by {job.daysCharged.by}
+              {job.daysCharged.at
+                ? ", " + new Intl.DateTimeFormat("en-GB", { timeZone: "Africa/Nairobi", day: "numeric", month: "short" }).format(new Date(job.daysCharged.at))
+                : ""}
+            </span>
+          )}
+          {job.isExtra && <span className="block text-xs text-[#595959]">This car is on another booking: the change goes on that booking&apos;s invoice.</span>}
+        </span>
+        {canEdit && active && !editing && (
+          <button type="button" data-days-charged-edit onClick={() => setEditing(true)} className={btnLight}>
+            Change days charged
+          </button>
+        )}
+      </div>
+      {editing && (
+        <div className="mt-2 grid gap-2">
+          <div className="grid gap-2 [grid-template-columns:repeat(auto-fit,minmax(150px,1fr))]">
+            <div>
+              <label htmlFor={id("days")} className={label}>
+                Days to charge (out {daysText(out)})
+              </label>
+              <input id={id("days")} data-days-charged-input inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} className={input} />
+            </div>
+            <div>
+              <label htmlFor={id("note")} className={label}>
+                Reason (shown on the invoice)
+              </label>
+              <input
+                id={id("note")}
+                data-days-charged-note
+                value={note}
+                maxLength={200}
+                onChange={(e) => setNote(e.target.value)}
+                placeholder={job.insuranceJob ? "e.g. Insurer approved 7 days" : "e.g. Returned early, agreed with client"}
+                className={input}
+              />
+            </div>
+          </div>
+          <p className="text-[13px] text-[#595959]">
+            {preview !== null ? (
+              <>
+                New charge for this car: <strong className="text-[#171717]">{ksh(preview)}</strong> (was {ksh(job.charge)}). The hire dates stay the same.
+              </>
+            ) : (
+              "Enter a whole number of days from 1 to " + out + "."
+            )}
+          </p>
+          {error && (
+            <p role="alert" className="text-[13px] font-bold text-[#a50e0e]">
+              {error}
+            </p>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <button type="button" data-days-charged-save onClick={() => save(days)} disabled={saving || preview === null} className={btnDark}>
+              {saving ? "Saving…" : "Save days charged"}
+            </button>
+            {job.daysCharged && (
+              <button type="button" onClick={() => save(String(out))} disabled={saving} className={btnLight}>
+                Charge every day again
+              </button>
+            )}
+            <button type="button" onClick={() => setEditing(false)} className={btnLight}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function JobEdit({ job, vehicleId, onDone, onCancel }: { job: VehicleJob; vehicleId: string; onDone: (odometer: number | null) => void; onCancel: () => void }) {
   const [fuelOut, setFuelOut] = useState(job.fuelOut);
   const [fuelIn, setFuelIn] = useState(job.fuelIn);
@@ -134,9 +257,11 @@ export default function DeskVehicleJobs({
   plate,
   onSaved,
   onOpenBooking,
+  canEditDays = false,
 }: {
   vehicleId: string;
   plate: string;
+  canEditDays?: boolean; // Homer, James and Joyce: change the days charged (it changes the invoice)
   onSaved: (message: string, odometerChanged: boolean) => void;
   onOpenBooking?: (bookingId: string) => boolean; // false when the booking isn't on the desk's list
 }) {
@@ -217,6 +342,7 @@ export default function DeskVehicleJobs({
                     <span className="flex flex-none items-center gap-1.5">
                       {job.onHireNow ? chip("On hire now", "blue") : job.updatedAt ? chip("Logged", "green") : chip("To fill in", "amber")}
                       {job.movedAway && chip("Moved to another plate", "grey")}
+                      {job.daysCharged && job.daysCharged.days < job.days && chip(job.daysCharged.days + " of " + job.days + " days charged", "amber")}
                       <span aria-hidden="true" className="text-xs text-[#595959]">
                         {isOpen ? "▲" : "▼"}
                       </span>
@@ -275,6 +401,14 @@ export default function DeskVehicleJobs({
                               {short && <strong className="text-[#a50e0e]">Fuel: came back with {short}</strong>}
                             </div>
                           )}
+                          <DaysCharged
+                            job={job}
+                            canEdit={canEditDays}
+                            onDone={async (message) => {
+                              await load();
+                              onSaved(message, true); // the booking total changed: reload the desk
+                            }}
+                          />
                           <div className="mt-2 text-[13px]">
                             <span className="text-[#595959]">Notes</span>
                             <p className="mt-0.5 whitespace-pre-line">{job.notes || <span className="text-[#595959]">None</span>}</p>

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { addDays, balanceOf, dayNumber, exclusiveEnd, formatDay, insurerAuthorised, ksh, todayNairobi, type PublicBookingResult, type StaffBooking, type VehicleCategory } from "../lib/hire";
+import { addDays, balanceOf, dayNumber, daysChargedLabel, exclusiveEnd, formatDay, insurerAuthorised, ksh, todayNairobi, type PublicBookingResult, type StaffBooking, type VehicleCategory } from "../lib/hire";
 import DeskAddBooking from "./DeskAddBooking";
 import DeskEditBooking from "./DeskEditBooking";
 import DeskExtraVehicles from "./DeskExtraVehicles";
@@ -1915,7 +1915,7 @@ export default function HireDesk() {
                     {ksh(selected.hireTotal)}
                     {selected.daysCharged && (
                       <span data-detail-days-charged className="ml-1.5 text-[13px] text-[#5f4400]">
-                        ({selected.daysCharged.days} of {selected.days} days charged{selected.daysCharged.note ? ": " + selected.daysCharged.note : ""})
+                        ({daysChargedLabel(selected.daysCharged.days, selected.days)}{selected.daysCharged.note ? ": " + selected.daysCharged.note : ""})
                       </span>
                     )}
                   </Row>

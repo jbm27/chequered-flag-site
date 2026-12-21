@@ -727,7 +727,7 @@ export type StaffBooking = {
   overlapApproved?: boolean; // staff approved this booking overlapping another on the same vehicle
   overlapNote?: string;
   overlapBy?: string;
-  daysCharged?: DaysCharged | null; // fewer days charged than the car was out (null: every day)
+  daysCharged?: DaysCharged | null; // fewer or more days charged than the car was out (null: every day)
   insurer?: InsurerDetails | null; // booked by an insurance company (e.g. a backup car); the customer is the driver
   hasAuthorisation?: boolean; // the company's authorisation (letter, email or LPO) is attached
   customerPin?: string; // an ordinary booking's company KRA PIN, printed on the invoice
@@ -762,9 +762,13 @@ export type ExtraVehicle = {
   daysCharged?: DaysCharged | null;
 };
 
-// Fewer days charged than the car was out (Homer, 21 Dec 2026), for example when an insurance company pays for
-// fewer days. The hire and waiver charges are already reduced; the invoice shows "days of booking.days charged".
+// Fewer or more days charged than the car was out (Homer, 21 Dec 2026), for example when an insurance company pays for
+// fewer days, or extra days are agreed. The hire and waiver charges are already adjusted pro rata.
 export type DaysCharged = { days: number; note: string; by: string; at: string };
+// Fewer days (e.g. the insurer pays 7 of 10) or more days (e.g. an agreed extension) than the car was out.
+export function daysChargedLabel(charged: number, out: number) {
+  return charged < out ? charged + " of " + out + " days charged" : charged + " days charged (car out " + (out === 1 ? "1 day" : out + " days") + ")";
+}
 
 // Insurance company bookings (Homer, 8 Dec 2026). The company pays after the car is taken, usually within a month,
 // so the booking records who at the company authorised it, and the invoice is addressed to the company.

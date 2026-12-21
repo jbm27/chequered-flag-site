@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { daysChargedLabel } from "../lib/hire";
 import { EXTRA_KM_RATE, FUEL_LEVELS, fuelShortfall, mileageSummary, type VehicleJob } from "../lib/vehicleJobs";
 
 // "Past jobs" on a vehicle record (desk → Vehicle records, Homer 30 Nov 2026). Every hire the vehicle has been out
@@ -53,7 +54,7 @@ function DaysCharged({ job, canEdit, onDone }: { job: VehicleJob; canEdit: boole
   const [saving, setSaving] = useState(false);
   const id = (name: string) => "dc-" + job.bookingId.slice(0, 8) + "-" + name;
   const n = /^\d+$/.test(days.trim()) ? Number(days.trim()) : NaN;
-  const preview = Number.isFinite(n) && n >= 1 && n <= out ? (n === out ? job.fullCharge : Math.round((job.fullCharge * n) / out)) : null;
+  const preview = Number.isFinite(n) && n >= 1 && n <= 366 ? (n === out ? job.fullCharge : Math.round((job.fullCharge * n) / out)) : null;
   const active = job.status === "pending" || job.status === "confirmed";
 
   async function save(value: string) {
@@ -69,7 +70,7 @@ function DaysCharged({ job, canEdit, onDone }: { job: VehicleJob; canEdit: boole
       if (!response.ok) throw new Error(body.error || "The days charged could not be saved.");
       setEditing(false);
       onDone(
-        job.reference + ": " + (body.days === body.of ? "every day charged again" : body.days + " of " + body.of + " days charged") + ", " + ksh(body.charge) +
+        job.reference + ": " + (body.days === body.of ? "every day charged again" : daysChargedLabel(body.days, body.of)) + ", " + ksh(body.charge) +
           (body.total !== null ? ". Booking total now " + ksh(body.total) + "; the invoice is updated." : "."),
       );
     } catch (err) {
@@ -85,12 +86,12 @@ function DaysCharged({ job, canEdit, onDone }: { job: VehicleJob; canEdit: boole
         <span>
           <span className="text-[#595959]">Days charged </span>
           <strong data-days-charged-text>
-            {now} of {daysText(out)} · {ksh(job.charge)}
+            {now > out ? daysText(now) + " (car out " + daysText(out) + ")" : now + " of " + daysText(out)} · {ksh(job.charge)}
           </strong>
           {job.charge === 0 && !job.daysCharged && <span className="text-[#595959]"> (no charge)</span>}
           {job.daysCharged && (
             <span className="block text-xs text-[#595959]">
-              {job.daysCharged.note ? job.daysCharged.note + " · " : ""}every day would be {ksh(job.fullCharge)} · changed by {job.daysCharged.by}
+              {job.daysCharged.note ? job.daysCharged.note + " · " : ""}normal price {ksh(job.fullCharge)} · changed by {job.daysCharged.by}
               {job.daysCharged.at
                 ? ", " + new Intl.DateTimeFormat("en-GB", { timeZone: "Africa/Nairobi", day: "numeric", month: "short" }).format(new Date(job.daysCharged.at))
                 : ""}
@@ -123,7 +124,7 @@ function DaysCharged({ job, canEdit, onDone }: { job: VehicleJob; canEdit: boole
                 value={note}
                 maxLength={200}
                 onChange={(e) => setNote(e.target.value)}
-                placeholder={job.insuranceJob ? "e.g. Insurer approved 7 days" : "e.g. Returned early, agreed with client"}
+                placeholder={job.insuranceJob ? "e.g. Insurer approved 7 days" : "e.g. Returned early / extra days agreed with client"}
                 className={input}
               />
             </div>
@@ -134,7 +135,7 @@ function DaysCharged({ job, canEdit, onDone }: { job: VehicleJob; canEdit: boole
                 New charge for this car: <strong className="text-[#171717]">{ksh(preview)}</strong> (was {ksh(job.charge)}). The hire dates stay the same.
               </>
             ) : (
-              "Enter a whole number of days from 1 to " + out + "."
+              "Enter a whole number of days, fewer or more than " + daysText(out) + "."
             )}
           </p>
           {error && (
@@ -342,7 +343,7 @@ export default function DeskVehicleJobs({
                     <span className="flex flex-none items-center gap-1.5">
                       {job.onHireNow ? chip("On hire now", "blue") : job.updatedAt ? chip("Logged", "green") : chip("To fill in", "amber")}
                       {job.movedAway && chip("Moved to another plate", "grey")}
-                      {job.daysCharged && job.daysCharged.days < job.days && chip(job.daysCharged.days + " of " + job.days + " days charged", "amber")}
+                      {job.daysCharged && job.daysCharged.days !== job.days && chip(daysChargedLabel(job.daysCharged.days, job.days), "amber")}
                       <span aria-hidden="true" className="text-xs text-[#595959]">
                         {isOpen ? "▲" : "▼"}
                       </span>

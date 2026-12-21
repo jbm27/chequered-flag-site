@@ -3139,9 +3139,7 @@ export async function setDaysCharged(raw: { bookingId?: unknown; days?: unknown;
     if (!/^\d+$/.test(wanted) || Number(wanted) < 1) throw staffError("Enter the number of days to charge, as a whole number.", 400);
     const n = Number(wanted);
     const plural = (k: number) => (k === 1 ? "1 day" : k + " days");
-    if (n > out) {
-      throw staffError("The car was out for " + plural(out) + ". To charge more days, change the return date on the booking.", 400);
-    }
+    if (n > 366) throw staffError("Enter 366 days or fewer.", 400);
     const saved = (row.days_charged && typeof row.days_charged === "object" ? row.days_charged : null) as Record<string, unknown> | null;
     const fullHire = saved ? Number(saved.fullHire) : Number(row.hire_total);
     const fullInsurance = saved ? Number(saved.fullInsurance) : Number(row.insurance_total);
@@ -3175,7 +3173,7 @@ export async function setDaysCharged(raw: { bookingId?: unknown; days?: unknown;
     const who = by.slice(0, 60);
     const today = todayNairobi();
     const charged = n === out ? null : { days: n, fullHire, fullInsurance, note, by: who, at: new Date().toISOString() };
-    const what = n === out ? "every day charged again (" + plural(out) + ")" : plural(n) + " charged of " + out + (note ? " (" + note + ")" : "");
+    const what = n === out ? "every day charged again (" + plural(out) + ")" : plural(n) + " charged, car out " + out + (note ? " (" + note + ")" : "");
     await client.query(
       `UPDATE bookings SET hire_total = $2, insurance_total = $3, days_charged = $4::jsonb,
               staff_note = LEFT(staff_note || $5, 500)
@@ -3184,7 +3182,7 @@ export async function setDaysCharged(raw: { bookingId?: unknown; days?: unknown;
     );
     await client.query(`UPDATE bookings SET total_due = total_due + $2 WHERE id = $1`, [target, delta]);
     await recordInvoiceRevision(client, target, snapshot, by, [
-      (row.parent_id ? row.reference + " d" : "D") + "ays charged " + before + " → " + n + " of " + out + (n < out && note ? " (" + note + ")" : ""),
+      (row.parent_id ? row.reference + " d" : "D") + "ays charged " + before + " → " + n + " (car out " + out + ")" + (n !== out && note ? " (" + note + ")" : ""),
     ]);
     await client.query("COMMIT");
     return { ok: true, reference: row.reference, days: n, of: out, charge: hire + insurance, total: newTotal };

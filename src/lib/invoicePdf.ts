@@ -5,7 +5,7 @@
 import { assemblePdf, escape, widthOf, wrap } from "./bookingPdf";
 import { COMPANY, CONTACT, PAYMENT } from "./contact";
 import type { DocImage } from "./documents";
-import { insurerAuthorised, invoiceDueDate, ksh, todayNairobi, type StaffBooking } from "./hire";
+import { daysChargedLabel, insurerAuthorised, invoiceDueDate, ksh, todayNairobi, type StaffBooking } from "./hire";
 
 const PAGE_W = 595.28;
 const PAGE_H = 841.89;
@@ -53,9 +53,9 @@ function dayMonth(iso: string) {
 export function invoiceFromBooking(booking: StaffBooking, make: string, logo?: DocImage | null, kind: "final" | "proforma" = "final"): InvoiceData {
   const proforma = kind === "proforma";
   const lines: InvoiceLine[] = [];
-  // Fewer days charged than the car was out (Homer, 21 Dec 2026): the charged days are the quantity.
+  // Fewer or more days charged than the car was out (Homer, 21 Dec 2026): the charged days are the quantity.
   const charged = (out: number, dc: StaffBooking["daysCharged"]) =>
-    dc && dc.days < out ? ", " + dc.days + " of " + out + " days charged" + (dc.note ? " (" + dc.note + ")" : "") : "";
+    dc && dc.days !== out ? ", " + daysChargedLabel(dc.days, out) + (dc.note ? " (" + dc.note + ")" : "") : "";
   const days = Math.max(1, booking.daysCharged?.days || booking.days);
   lines.push({
     description:

@@ -58,3 +58,11 @@ export const COMPANY_LIST_USERS = ["homer.johnstone", "james.boyd.moss", "joyce.
 export function canManageCompanies(username: string | null | undefined) {
   return Boolean(username) && COMPANY_LIST_USERS.includes(String(username).trim().toLowerCase());
 }
+
+// Using a car the workshop app still shows as in the workshop (its job card is open): only Homer, James and Joyce,
+// with a reason (Homer, 14 Dec 2026). Checked on the server.
+export const WORKSHOP_OVERRIDE_USERS = ["homer.johnstone", "james.boyd.moss", "joyce.wanjiru"];
+
+export function canOverrideWorkshop(username: string | null | undefined) {
+  return Boolean(username) && WORKSHOP_OVERRIDE_USERS.includes(String(username).trim().toLowerCase());
+}

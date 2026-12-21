@@ -7,6 +7,7 @@ import {
   listBookings,
   listLicencesOnFile,
   listVehicleRecords,
+  listWorkshopStatus,
   publicError,
   staffFromToken,
   updateBooking,
@@ -34,7 +35,12 @@ export async function GET() {
   try {
     await requireStaff();
     // Fetched together rather than one after another (each is a trip to the database).
-    const [bookings, records, licences] = await Promise.all([listBookings(), listVehicleRecords(), listLicencesOnFile()]);
+    const [bookings, records, workshop, licences] = await Promise.all([
+      listBookings(),
+      listVehicleRecords(),
+      listWorkshopStatus(),
+      listLicencesOnFile(),
+    ]);
     const fleet = FLEET.map((vehicle) => ({
       id: vehicle.id,
       model: vehicle.model,
@@ -51,6 +57,7 @@ export async function GET() {
       notes: records[vehicle.id]?.notes ?? "",
       updatedAt: records[vehicle.id]?.updatedAt ?? "",
       updatedBy: records[vehicle.id]?.updatedBy ?? "",
+      workshop: workshop[vehicle.id] ?? null, // from the workshop app: in the workshop now, and its odometer reading
     }));
     return NextResponse.json({ bookings, fleet, licences }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {

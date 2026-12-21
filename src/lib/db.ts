@@ -18,7 +18,8 @@ import {
 import { VEHICLE_RECORDS } from "./vehicleRecords";
 import { FUEL_LEVELS, type GateItem, type VehicleJob } from "./vehicleJobs";
 import type { CalendarBooking } from "./ics";
-import { canUseCalendarLink } from "./access";
+import { canOverrideWorkshop, canUseCalendarLink } from "./access";
+import { fetchWorkshopStatus, plateKey as workshopPlateKey, type WorkshopJobCard } from "./workshopStatus";
 import { contractEmailReady, sendContractEmail, siteUrl } from "./notify";
 import {
   addDays,
@@ -40,6 +41,7 @@ import {
   type PublicBookingResult,
   type PublicModelCard,
   type PaymentEntry,
+  type DaysCharged,
   type StaffBooking,
   type VehicleCategory,
   ksh,
@@ -51,11 +53,17 @@ import {
   PROFORMA_START,
   type ExtraVehicle,
 } from "./hire";
+import { staffForcePasswordEnabled } from "./staffPassword";
+import { sendStaffEmail, staffMailConfigured } from "./mail";
 
 const SESSION_DAYS = 14;
 const LOGIN_LIMIT = 8; // wrong passwords per username in 15 minutes before sign-in is paused
+const RESET_LIMIT = 5; // reset emails per address in an hour
+const RESET_HOURS = 1; // how long a reset link stays valid
 const SETUP_MESSAGE =
   "Staff sign-in is not ready. In the Vercel project, add HIRE_STAFF_USERNAME and HIRE_STAFF_PASSWORD (at least 8 characters) for Production, Preview, and Development, then redeploy.";
+const RESET_SENT_MESSAGE =
+  "If that email belongs to a hire desk account, a reset link has been sent. Check your inbox (and spam). The link works for one hour.";
 
 type Busy = { vehicleId: string; pickup: string; returnOn: string };
 
@@ -213,6 +221,22 @@ async function setup() {
     -- Desk logins have a role (Homer, 2 Dec 2026): 'staff' (the whole hire desk) or 'askari' (the gate log only:
     -- mileage and fuel when hire cars go out and come back). Every desk feature refuses an askari login.
     ALTER TABLE staff_users ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'staff';
+    -- Email for password-reset links (Homer, Dec 2026). Empty until set on Team; unique when present.
+    ALTER TABLE staff_users ADD COLUMN IF NOT EXISTS email text NOT NULL DEFAULT '';
+    CREATE UNIQUE INDEX IF NOT EXISTS staff_users_email_unique ON staff_users (lower(email)) WHERE email <> '';
+    CREATE TABLE IF NOT EXISTS staff_password_resets (
+      token_hash text PRIMARY KEY,
+      staff_id integer NOT NULL REFERENCES staff_users(id) ON DELETE CASCADE,
+      expires_at timestamptz NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS staff_password_resets_staff_idx ON staff_password_resets (staff_id);
+    -- Rate-limit forgot-password emails (see requestStaffPasswordReset).
+    CREATE TABLE IF NOT EXISTS staff_reset_requests (
+      email text NOT NULL,
+      at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS staff_reset_requests_idx ON staff_reset_requests (email, at);
     -- Who set the price by hand on the desk (Edit → Price). '' means the standard price (days × daily rate).
     ALTER TABLE bookings ADD COLUMN IF NOT EXISTS price_set_by text NOT NULL DEFAULT '';
     -- Insurance company bookings and invoices (Homer, 8 Dec 2026). insurer: the company's details and who
@@ -369,6 +393,10 @@ async function setup() {
     -- Whether the first driver's licence was reused from file, kept beside the photos so the desk's bookings list
     -- doesn't read every licence photo to show its tag (Homer, 14 Dec 2026). Filled in once for older rows.
     ALTER TABLE booking_documents ADD COLUMN IF NOT EXISTS from_file boolean;
+    -- Days charged (Homer, 21 Dec 2026): when the client, often an insurance company, pays for fewer days than the
+    -- car was out. {days, fullHire, fullInsurance, note, by, at}: hire_total and insurance_total hold the reduced
+    -- charges; fullHire/fullInsurance are the charges for every day, to go back to. NULL: every day is charged.
+    ALTER TABLE bookings ADD COLUMN IF NOT EXISTS days_charged jsonb;
     UPDATE booking_documents SET from_file = COALESCE(drivers->0->>'fromFile' = 'true', false) WHERE from_file IS NULL;
     CREATE TABLE IF NOT EXISTS customer_licences (
       email text PRIMARY KEY,
@@ -435,6 +463,17 @@ async function setup() {
       PRIMARY KEY (booking_id, vehicle_id)
     );
     CREATE INDEX IF NOT EXISTS vehicle_job_logs_vehicle_idx ON vehicle_job_logs (vehicle_id);
+    -- From the workshop app (every few minutes): a hire car with a job card that is not completed is in the
+    -- workshop and cannot be hired; odometer_* is the workshop's highest reading (test drives, check-in/out).
+    CREATE TABLE IF NOT EXISTS workshop_status (
+      vehicle_id text PRIMARY KEY REFERENCES vehicles(id),
+      in_workshop boolean NOT NULL DEFAULT false,
+      jobs jsonb NOT NULL DEFAULT '[]'::jsonb,
+      odometer_km integer,
+      odometer_at text,
+      odometer_source text NOT NULL DEFAULT '',
+      synced_at timestamptz NOT NULL DEFAULT now()
+    );
     -- Vehicles added or removed on the desk (Vehicle records, Homer 8 Dec 2026). added = true: a vehicle bought
     -- since the fleet list in lib/fleet.ts. A vehicle is removed while removed_at is set; its past bookings are kept.
     CREATE TABLE IF NOT EXISTS fleet_changes (
@@ -496,20 +535,61 @@ async function setup() {
     [FLEET.map((v) => v.id), FLEET.map((v) => VEHICLE_RECORDS[v.id]?.year ?? null), FLEET.map((v) => VEHICLE_RECORDS[v.id]?.km ?? null)],
   );
 
-  const count = await db.query<{ n: number }>("SELECT COUNT(*)::int AS n FROM staff_users");
-  if (count.rows[0].n === 0) {
-    const username = String(process.env.HIRE_STAFF_USERNAME || "").trim().toLowerCase();
-    const password = String(process.env.HIRE_STAFF_PASSWORD || "");
-    if (!username || !password) {
-      console.error("Hire desk: HIRE_STAFF_USERNAME and HIRE_STAFF_PASSWORD are not set.");
-    } else if (password.length < 8 || !/^[a-z0-9._-]{3,40}$/.test(username)) {
-      console.error("Hire desk: staff username or password does not meet the rules. Password needs at least 8 characters.");
-    } else {
-      const { salt, hash } = hashPassword(password);
-      await db.query("INSERT INTO staff_users (username, password_hash, salt) VALUES ($1, $2, $3)", [username, hash, salt]);
-    }
-  }
+  await applyStaffEnvCredentials(db);
 }
+
+// First desk login, or a one-shot password reset when everyone is locked out.
+// HIRE_STAFF_FORCE_PASSWORD=1 updates (or creates) HIRE_STAFF_USERNAME with HIRE_STAFF_PASSWORD,
+// clears that person's sessions, then you remove the force flag from Vercel and redeploy.
+async function applyStaffEnvCredentials(db: Pool) {
+  const username = String(process.env.HIRE_STAFF_USERNAME || "").trim().toLowerCase();
+  const password = String(process.env.HIRE_STAFF_PASSWORD || "");
+  const forceReset = staffForcePasswordEnabled(process.env.HIRE_STAFF_FORCE_PASSWORD);
+  const count = await db.query<{ n: number }>("SELECT COUNT(*)::int AS n FROM staff_users");
+  const empty = count.rows[0].n === 0;
+
+  if (!empty && !forceReset) return;
+
+  if (!username || !password) {
+    console.error(
+      forceReset
+        ? "Hire desk: HIRE_STAFF_FORCE_PASSWORD is set, but HIRE_STAFF_USERNAME and HIRE_STAFF_PASSWORD are missing."
+        : "Hire desk: HIRE_STAFF_USERNAME and HIRE_STAFF_PASSWORD are not set.",
+    );
+    return;
+  }
+  if (password.length < 8 || !/^[a-z0-9._-]{3,40}$/.test(username)) {
+    console.error("Hire desk: staff username or password does not meet the rules. Password needs at least 8 characters.");
+    return;
+  }
+
+  const { salt, hash } = hashPassword(password);
+  if (empty) {
+    await db.query("INSERT INTO staff_users (username, password_hash, salt) VALUES ($1, $2, $3)", [username, hash, salt]);
+    return;
+  }
+
+  const updated = await db.query<{ id: number }>(
+    `UPDATE staff_users SET password_hash = $2, salt = $3 WHERE username = $1 RETURNING id`,
+    [username, hash, salt],
+  );
+  let staffId = updated.rows[0]?.id;
+  if (!staffId) {
+    const created = await db.query<{ id: number }>(
+      "INSERT INTO staff_users (username, password_hash, salt) VALUES ($1, $2, $3) RETURNING id",
+      [username, hash, salt],
+    );
+    staffId = created.rows[0].id;
+  }
+  await db.query("DELETE FROM staff_sessions WHERE staff_id = $1", [staffId]);
+  await db.query("DELETE FROM staff_login_failures WHERE username = $1", [username]);
+  console.error(
+    "Hire desk: password for " +
+      username +
+      " was reset from env. Remove HIRE_STAFF_FORCE_PASSWORD from Vercel and redeploy.",
+  );
+}
+
 
 export async function ensureReady() {
   if (!globalForPg.hireReady) {
@@ -524,6 +604,115 @@ export async function ensureReady() {
     const db = pool();
     if (db) await loadFleetChanges(db).catch(() => undefined);
   }
+  // Which cars are in the workshop (waits only for the first check after a server starts).
+  await refreshWorkshopStatus();
+}
+
+// ---------- Workshop link ----------
+
+const WORKSHOP_SYNC_MS = 2 * 60 * 1000;
+const workshopSync = globalThis as unknown as { workshopSyncedAt?: number; workshopSyncing?: Promise<void> };
+
+// Pull the workshop's status for every hire car into workshop_status, and raise each car's odometer to the
+// workshop's reading when that is higher. If the workshop cannot be reached, the last status is kept.
+async function syncWorkshopStatus() {
+  const db = pool();
+  if (!db) return;
+  // The hire site's own list is the master list: ask the workshop about these plates, whoever it has them under.
+  const vehicles = await db.query<{ id: string; plate: string }>(`SELECT id, plate FROM vehicles`);
+  const cars = await fetchWorkshopStatus(vehicles.rows.map((vehicle) => vehicle.plate));
+  workshopSync.workshopSyncedAt = Date.now();
+  if (!cars) return;
+  for (const vehicle of vehicles.rows) {
+    const car = cars.get(workshopPlateKey(vehicle.plate));
+    await db.query(
+      `INSERT INTO workshop_status (vehicle_id, in_workshop, jobs, odometer_km, odometer_at, odometer_source, synced_at)
+       VALUES ($1, $2, $3::jsonb, $4, $5, $6, now())
+       ON CONFLICT (vehicle_id) DO UPDATE SET
+         in_workshop = EXCLUDED.in_workshop, jobs = EXCLUDED.jobs, odometer_km = EXCLUDED.odometer_km,
+         odometer_at = EXCLUDED.odometer_at, odometer_source = EXCLUDED.odometer_source, synced_at = now()`,
+      [
+        vehicle.id,
+        Boolean(car?.inWorkshop),
+        JSON.stringify(car?.jobs || []),
+        car?.odometer?.km ?? null,
+        car?.odometer?.at ?? null,
+        car?.odometer ? car.odometer.source : "",
+      ],
+    );
+    if (car?.odometer) {
+      // Only ever upwards. updated_at is left alone: it is how the desk knows a car was checked after a hire.
+      await db.query(
+        `INSERT INTO vehicle_records (vehicle_id, odometer_km, updated_at, updated_by)
+         VALUES ($1, $2, to_timestamp(0), 'Workshop')
+         ON CONFLICT (vehicle_id) DO UPDATE SET odometer_km = EXCLUDED.odometer_km
+         WHERE vehicle_records.odometer_km IS NULL OR vehicle_records.odometer_km < EXCLUDED.odometer_km`,
+        [vehicle.id, car.odometer.km],
+      );
+    }
+  }
+}
+
+// Fresh enough workshop status: wait for the first sync, then refresh in the background every 2 minutes.
+export async function refreshWorkshopStatus(wait = false) {
+  const stale = Date.now() - (workshopSync.workshopSyncedAt || 0) > WORKSHOP_SYNC_MS;
+  if (stale && !workshopSync.workshopSyncing) {
+    workshopSync.workshopSyncing = syncWorkshopStatus()
+      .catch(() => console.error("workshop status sync failed"))
+      .finally(() => {
+        workshopSync.workshopSyncing = undefined;
+      });
+  }
+  if ((wait || !workshopSync.workshopSyncedAt) && workshopSync.workshopSyncing) await workshopSync.workshopSyncing;
+}
+
+export type WorkshopStatusRow = {
+  inWorkshop: boolean;
+  jobs: WorkshopJobCard[];
+  odometerKm: number | null;
+  odometerAt: string | null;
+  odometerSource: string;
+  syncedAt: string;
+};
+
+// Staff desk: the workshop status of every car, by vehicle id.
+export async function listWorkshopStatus(): Promise<Record<string, WorkshopStatusRow>> {
+  await ensureReady();
+  const db = pool();
+  if (!db) return {};
+  const result = await db.query<{
+    vehicle_id: string;
+    in_workshop: boolean;
+    jobs: WorkshopJobCard[];
+    odometer_km: number | null;
+    odometer_at: string | null;
+    odometer_source: string;
+    synced_at: Date;
+  }>(`SELECT vehicle_id, in_workshop, jobs, odometer_km, odometer_at, odometer_source, synced_at FROM workshop_status`);
+  const out: Record<string, WorkshopStatusRow> = {};
+  for (const row of result.rows) {
+    out[row.vehicle_id] = {
+      inWorkshop: Boolean(row.in_workshop),
+      jobs: Array.isArray(row.jobs) ? row.jobs : [],
+      odometerKm: row.odometer_km === null ? null : Number(row.odometer_km),
+      odometerAt: row.odometer_at,
+      odometerSource: row.odometer_source || "",
+      syncedAt: new Date(row.synced_at).toISOString(),
+    };
+  }
+  return out;
+}
+
+async function carsInWorkshop(client: Pool | PoolClient) {
+  const result = await client.query<{ vehicle_id: string; jobs: WorkshopJobCard[] }>(
+    `SELECT vehicle_id, jobs FROM workshop_status WHERE in_workshop`,
+  );
+  return new Map(result.rows.map((row) => [row.vehicle_id, Array.isArray(row.jobs) ? row.jobs : []]));
+}
+
+function workshopJobText(jobs: WorkshopJobCard[]) {
+  const numbers = jobs.map((job) => job.jobNumber).filter(Boolean);
+  return numbers.length ? " (job " + numbers.join(", ") + ")" : "";
 }
 
 let fleetLoadedAt = 0;
@@ -762,6 +951,8 @@ export async function loadAvailability(pickup: string, returnOn: string, from: s
   const calendar = Array.from({ length: 21 }, (_, index) => addDays(calendarFrom, index));
   const horizon = addDays(today, 180);
   const busy = await busyBookings(db, today, horizon);
+  // Cars in the workshop are not free on any date until their job card is completed.
+  for (const vehicleId of Array.from((await carsInWorkshop(db)).keys())) busy.push({ vehicleId, pickup: today, returnOn: addDays(horizon, 1) });
   // How many days after the pick-up the return is (not the hire days), to keep the same length when suggesting dates.
   const span = Math.max(0, (dayNumber(returnOn) ?? 0) - (dayNumber(pickup) ?? 0));
   const returnForSpan = (start: string) => (span === 0 ? start : addDays(start, span));
@@ -997,6 +1188,7 @@ async function pickVehicle(
   pickup: string,
   returnOn: string,
   ignoreId: string,
+  workshopOverride?: { by: string; note: string },
 ) {
   const vehicle = await client.query<{ id: string; model: string; plate: string; category: string; active: boolean }>(
     `SELECT id, model, plate, category, active FROM vehicles WHERE id = $1 FOR UPDATE`,
@@ -1004,6 +1196,22 @@ async function pickVehicle(
   );
   const chosen = vehicle.rows[0];
   if (!chosen || !chosen.active) throw staffError("Choose a vehicle from the list.", 400);
+  const workshop = await client.query<{ jobs: WorkshopJobCard[] }>(
+    `SELECT jobs FROM workshop_status WHERE vehicle_id = $1 AND in_workshop`,
+    [chosen.id],
+  );
+  let inWorkshop = "";
+  if (workshop.rows[0]) {
+    inWorkshop = chosen.plate + " is in the workshop" + workshopJobText(workshop.rows[0].jobs || []);
+    if (!workshopOverride || !canOverrideWorkshop(workshopOverride.by)) {
+      throw staffError(
+        inWorkshop + ". It can be hired once the workshop releases it" +
+          (workshopOverride ? "; only Homer, James or Joyce can use it before then." : "."),
+        409,
+      );
+    }
+    if (workshopOverride.note.trim().length < 3) throw staffError("Add a short reason for using a car that's in the workshop.", 400);
+  }
   if (want.model && chosen.model !== want.model) throw staffError(chosen.plate + " is a " + chosen.model + ". To change the model, use Edit.", 400);
   if (want.category && chosen.category !== want.category) {
     throw staffError(chosen.plate + " is not in the same class (" + want.category + "). Choose a vehicle in the same class.", 400);
@@ -1016,7 +1224,15 @@ async function pickVehicle(
      ORDER BY pickup_on`,
     [chosen.id, ignoreId, pickup, exclusiveEnd(pickup, returnOn)],
   );
-  return { id: chosen.id, plate: chosen.plate, model: chosen.model, category: chosen.category, clash: clashes.rows[0]?.reference || "", clashes: clashes.rows };
+  return {
+    id: chosen.id,
+    plate: chosen.plate,
+    model: chosen.model,
+    category: chosen.category,
+    clash: clashes.rows[0]?.reference || "",
+    clashes: clashes.rows,
+    inWorkshop,
+  };
 }
 
 // Makes the booking, then issues its hire contract (signed already for a website booking, signed at checkout).
@@ -1150,6 +1366,7 @@ async function createBookingInner(raw: Partial<BookingInput>, opts?: CreateOptio
          WHERE v.active = true
            AND v.model = $1
            AND NOT (v.id = ANY($4::text[]))
+           AND NOT EXISTS (SELECT 1 FROM workshop_status w WHERE w.vehicle_id = v.id AND w.in_workshop)
            AND NOT EXISTS (
              SELECT 1 FROM bookings b
              WHERE b.vehicle_id = v.id
@@ -1401,6 +1618,15 @@ export async function attachPaymentCode(reference: string, email: string, mpesaC
   return { ok: true, mpesaCode: code };
 }
 
+// Fewer days charged than the car was out (Homer, 21 Dec 2026). null: every day is charged.
+function mapDaysCharged(raw: unknown): DaysCharged | null {
+  if (!raw || typeof raw !== "object") return null;
+  const v = raw as Record<string, unknown>;
+  const days = Number(v.days);
+  if (!Number.isInteger(days) || days < 1) return null;
+  return { days, note: String(v.note || ""), by: String(v.by || ""), at: String(v.at || ""), full: Number(v.fullHire || 0) + Number(v.fullInsurance || 0) };
+}
+
 function mapStaff(row: Record<string, unknown>): StaffBooking {
   const plate = row.vehicle_id ? vehicleById(String(row.vehicle_id))?.plate || null : null;
   return {
@@ -1439,6 +1665,7 @@ function mapStaff(row: Record<string, unknown>): StaffBooking {
     overlapNote: String(row.overlap_note || ""),
     overlapBy: String(row.overlap_by || ""),
     insurer: row.insurer && typeof row.insurer === "object" ? { ...emptyInsurer(), ...(row.insurer as object) } : null,
+    daysCharged: mapDaysCharged(row.days_charged),
     hasAuthorisation: Boolean(row.has_authorisation),
     customerPin: String(row.customer_pin || ""),
     invoiceNumber: row.invoice_number === null || row.invoice_number === undefined ? null : Number(row.invoice_number),
@@ -1479,7 +1706,7 @@ export async function listBookings() {
             days, daily_rate, hire_total, insurance_total, delivery_fee, total_due,
             ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
             source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
-            overlap_approved, overlap_note, overlap_by, insurer, customer_pin, invoice_number, invoice_date::text, proforma_number, proforma_date::text,
+            overlap_approved, overlap_note, overlap_by, insurer, days_charged, customer_pin, invoice_number, invoice_date::text, proforma_number, proforma_date::text,
             invoice_version, invoice_revised_on::text, ${INVOICE_REVISIONS_SQL},
             EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation,
             EXISTS (SELECT 1 FROM booking_documents d WHERE d.booking_id = bookings.id) AS has_documents,
@@ -1550,6 +1777,7 @@ async function decideQuote(db: Pool, id: string, staffNote: string, nextStatus: 
        FROM vehicles v
        WHERE v.active = true
          AND v.model = $1
+         AND NOT EXISTS (SELECT 1 FROM workshop_status w WHERE w.vehicle_id = v.id AND w.in_workshop)
          AND NOT EXISTS (
            SELECT 1 FROM bookings b
            WHERE b.vehicle_id = v.id
@@ -1851,6 +2079,7 @@ async function editBookingInner(id: string, raw: Partial<BookingEdit>, editedBy:
          FROM vehicles v
          WHERE v.active = true
            AND v.model = $1
+           AND NOT EXISTS (SELECT 1 FROM workshop_status w WHERE w.vehicle_id = v.id AND w.in_workshop)
            AND NOT EXISTS (
              SELECT 1 FROM bookings b
              WHERE b.vehicle_id = v.id
@@ -1941,7 +2170,9 @@ async function editBookingInner(id: string, raw: Partial<BookingEdit>, editedBy:
            days = $12, daily_rate = $13, hire_total = $14, insurance_total = $15, delivery_fee = $16, total_due = $17,
            ooh = $18, ooh_note = $19, mpesa_code = $20, staff_note = $21,
            amount_paid = COALESCE($22::integer, amount_paid),
-           delivery_mode = $23, delivery_summary = $24, delivery_detail = $25, delivery_manual = $26, price_set_by = $27
+           delivery_mode = $23, delivery_summary = $24, delivery_detail = $25, delivery_manual = $26, price_set_by = $27,
+           -- Days charged stay only while the dates, model and charges are the same (a new price starts afresh).
+           days_charged = CASE WHEN $28::boolean THEN days_charged ELSE NULL END
        WHERE id = $1`,
       [
         id,
@@ -1971,6 +2202,7 @@ async function editBookingInner(id: string, raw: Partial<BookingEdit>, editedBy:
         deliveryDetailText,
         deliveryManual,
         priceSetBy,
+        unchanged && hireTotal === Number(row.hire_total) && insuranceTotal === Number(row.insurance_total),
       ],
     );
     if (raw.insurer !== undefined) {
@@ -2198,8 +2430,9 @@ export async function allocateVehicle(
   allocatedBy: string,
   overlapRaw?: { approve?: unknown; note?: unknown },
   swapWithRaw?: unknown,
+  workshopRaw?: { approve?: unknown; note?: unknown },
 ) {
-  const result = await allocateVehicleInner(id, vehicleIdRaw, allocatedBy, overlapRaw, swapWithRaw);
+  const result = await allocateVehicleInner(id, vehicleIdRaw, allocatedBy, overlapRaw, swapWithRaw, workshopRaw);
   // The car changed: the contract is amended (and the swapped booking's too).
   const db = pool();
   if (db && /^[0-9a-f-]{36}$/i.test(id)) await syncContract(id, allocatedBy, true);
@@ -2216,6 +2449,7 @@ async function allocateVehicleInner(
   allocatedBy: string,
   overlapRaw?: { approve?: unknown; note?: unknown },
   swapWithRaw?: unknown,
+  workshopRaw?: { approve?: unknown; note?: unknown },
 ) {
   await ensureReady();
   const db = pool();
@@ -2248,7 +2482,10 @@ async function allocateVehicleInner(
       [row.vehicle_id || "", row.model_name],
     );
     const category = cls.rows[0]?.category || "";
-    const chosen = await pickVehicle(client, vehicleId, { category }, row.pickup_on, row.return_on, id);
+    // Homer, James or Joyce can use a car the workshop hasn't released yet, with a reason.
+    const workshopNote = String(workshopRaw?.note ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+    const workshopOverride = workshopRaw?.approve === true ? { by, note: workshopNote } : undefined;
+    const chosen = await pickVehicle(client, vehicleId, { category }, row.pickup_on, row.return_on, id, workshopOverride);
     const note = (text: string) =>
       `staff_note = left(CASE WHEN staff_note = '' THEN ${text} ELSE staff_note || ' · ' || ${text} END, 500)`;
 
@@ -2293,13 +2530,14 @@ async function allocateVehicleInner(
     if (chosen.clash && !approve) {
       throw staffError(chosen.plate + " is already booked on " + chosen.clash + " for those dates. Swap plates or approve the overlap.", 409);
     }
-    if (chosen.id === row.vehicle_id && !chosen.clash) {
+    if (chosen.id === row.vehicle_id && !chosen.clash && !chosen.inWorkshop) {
       await client.query("COMMIT");
       return { ok: true, reference: row.reference, plate: chosen.plate, overlap: "", swapped: null };
     }
     const stamp =
       chosen.plate + (chosen.model !== row.model_name ? " (" + chosen.model + ")" : "") + " allocated by " + by + " on " + todayNairobi() +
-      (chosen.clash ? ", overlapping " + chosen.clash + " (approved)" : "") + ".";
+      (chosen.clash ? ", overlapping " + chosen.clash + " (approved)" : "") +
+      (chosen.inWorkshop ? "; still in the workshop, used anyway: " + workshopNote : "") + ".";
     const invoiceBefore = await invoiceSnapshot(client, row.id);
     await client.query(
       `UPDATE bookings
@@ -3053,9 +3291,11 @@ export async function listVehicleJobs(vehicleId: string): Promise<VehicleJob[]> 
     return_on: string; return_time: string; days: number; vehicle_id: string | null;
     fuel_out: string | null; fuel_in: string | null; km_out: number | null; km_in: number | null; notes: string | null;
     updated_at: Date | null; updated_by: string | null;
+    hire_total: number; insurance_total: number; days_charged: unknown; is_extra: boolean; insurance_job: boolean;
   }>(
     `SELECT b.id::text, b.reference, b.status, b.customer_name, b.pickup_on::text, b.pickup_time, b.return_on::text,
-            b.return_time, b.days, b.vehicle_id, l.fuel_out, l.fuel_in, l.km_out, l.km_in, l.notes, l.updated_at, l.updated_by
+            b.return_time, b.days, b.vehicle_id, l.fuel_out, l.fuel_in, l.km_out, l.km_in, l.notes, l.updated_at, l.updated_by,
+            b.hire_total, b.insurance_total, b.days_charged, b.parent_id IS NOT NULL AS is_extra, b.insurer IS NOT NULL AS insurance_job
      FROM bookings b
      LEFT JOIN vehicle_job_logs l ON l.booking_id = b.id AND l.vehicle_id = $1
      WHERE (b.vehicle_id = $1 AND b.status IN ('pending', 'confirmed') AND b.pickup_on <= $2::date)
@@ -3083,7 +3323,266 @@ export async function listVehicleJobs(vehicleId: string): Promise<VehicleJob[]> 
     notes: row.notes || "",
     updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : "",
     updatedBy: row.updated_by || "",
+    charge: Number(row.hire_total) + Number(row.insurance_total),
+    fullCharge:
+      row.days_charged && typeof row.days_charged === "object"
+        ? Number((row.days_charged as Record<string, unknown>).fullHire || 0) + Number((row.days_charged as Record<string, unknown>).fullInsurance || 0)
+        : Number(row.hire_total) + Number(row.insurance_total),
+    daysCharged: mapDaysCharged(row.days_charged),
+    isExtra: Boolean(row.is_extra),
+    insuranceJob: Boolean(row.insurance_job),
   }));
+}
+
+// Past jobs → Days charged (Homer, 21 Dec 2026): the client, often an insurance company, pays for fewer days than
+// the car was out. The hire and waiver charges go down in proportion (from the charges for every day), the booking's
+// total follows, and an invoice that has a number gets a new version saying what changed. The hire dates stay as
+// they are (the car was out). Setting it back to every day restores the full charges exactly.
+export async function setDaysCharged(raw: { bookingId?: unknown; days?: unknown; note?: unknown }, by: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const bookingId = String(raw.bookingId ?? "");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That job was not found.", 404);
+  const wanted = String(raw.days ?? "").trim();
+  const note = String(raw.note ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const found = await client.query<{
+      reference: string; parent_id: string | null; status: string; days: number; hire_total: number; insurance_total: number; days_charged: unknown;
+    }>(`SELECT reference, parent_id::text, status, days, hire_total, insurance_total, days_charged FROM bookings WHERE id = $1 FOR UPDATE`, [bookingId]);
+    const row = found.rows[0];
+    if (!row) throw staffError("That job was not found.", 404);
+    if (row.status !== "pending" && row.status !== "confirmed") throw staffError("Only held or paid hires can be changed.", 409);
+    const out = Math.max(1, Number(row.days));
+    if (!/^\d+$/.test(wanted) || Number(wanted) < 1) throw staffError("Enter the number of days to charge, as a whole number.", 400);
+    const n = Number(wanted);
+    const plural = (k: number) => (k === 1 ? "1 day" : k + " days");
+    if (n > 366) throw staffError("Enter 366 days or fewer.", 400);
+    const saved = (row.days_charged && typeof row.days_charged === "object" ? row.days_charged : null) as Record<string, unknown> | null;
+    const fullHire = saved ? Number(saved.fullHire) : Number(row.hire_total);
+    const fullInsurance = saved ? Number(saved.fullInsurance) : Number(row.insurance_total);
+    const before = saved ? Number(saved.days) || out : out;
+    if (n === before) {
+      if (n === out) throw staffError("Every day is already charged.", 400);
+      // Only the reason changes: no new charge, no new invoice version.
+      await client.query(`UPDATE bookings SET days_charged = days_charged || jsonb_build_object('note', $2::text) WHERE id = $1`, [bookingId, note]);
+      await client.query("COMMIT");
+      return { ok: true, reference: row.reference, days: n, of: out, charge: Number(row.hire_total) + Number(row.insurance_total), total: null };
+    }
+    const hire = n === out ? fullHire : Math.round((fullHire * n) / out);
+    const insurance = n === out ? fullInsurance : Math.round((fullInsurance * n) / out);
+    const delta = hire + insurance - Number(row.hire_total) - Number(row.insurance_total);
+    // The booking that carries the total and the invoice: this one, or the main booking for an extra car.
+    const target = row.parent_id || bookingId;
+    if (row.parent_id) await client.query(`SELECT 1 FROM bookings WHERE id = $1 FOR UPDATE`, [target]);
+    const main = await client.query<{ total_due: number; amount_paid: number; discount: number; delivery_fee: number | null }>(
+      `SELECT total_due, amount_paid, discount, delivery_fee FROM bookings WHERE id = $1`,
+      [target],
+    );
+    const m = main.rows[0];
+    const newTotal = Number(m.total_due) + delta;
+    if (!row.parent_id && Number(m.discount || 0) > hire + insurance + Number(m.delivery_fee || 0)) {
+      throw staffError("The discount of " + ksh(Number(m.discount)) + " is more than the new price. Lower or remove the discount first.", 400);
+    }
+    if (Number(m.amount_paid) > newTotal) {
+      throw staffError(ksh(Number(m.amount_paid)) + " has already been paid, more than the new total of " + ksh(newTotal) + ". Correct the payment first.", 400);
+    }
+    const snapshot = await invoiceSnapshot(client, target);
+    const who = by.slice(0, 60);
+    const today = todayNairobi();
+    const charged = n === out ? null : { days: n, fullHire, fullInsurance, note, by: who, at: new Date().toISOString() };
+    const what = n === out ? "every day charged again (" + plural(out) + ")" : plural(n) + " charged, car out " + out + (note ? " (" + note + ")" : "");
+    await client.query(
+      `UPDATE bookings SET hire_total = $2, insurance_total = $3, days_charged = $4::jsonb,
+              staff_note = LEFT(staff_note || $5, 500)
+       WHERE id = $1`,
+      [bookingId, hire, insurance, charged ? JSON.stringify(charged) : null, (" · Days charged: " + what + ", by " + who + " on " + today + ".")],
+    );
+    await client.query(`UPDATE bookings SET total_due = total_due + $2 WHERE id = $1`, [target, delta]);
+    await recordInvoiceRevision(client, target, snapshot, by, [
+      (row.parent_id ? row.reference + " d" : "D") + "ays charged " + before + " → " + n + " (car out " + out + ")" + (n !== out && note ? " (" + note + ")" : ""),
+    ]);
+    await client.query("COMMIT");
+    return { ok: true, reference: row.reference, days: n, of: out, charge: hire + insurance, total: newTotal };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+// Move a job's dates from the job card (Homer, 21 Dec 2026): Past jobs or the booking selected on the calendar.
+// The car stays the same. A clash with another booking on that car is flagged; moving onto it anyway needs a
+// reason (an approved overlap, as when choosing a plate). Moving a main booking moves its replacement and extra
+// cars by the same number of days. Same length: the charge stays; a different length: the charge changes per day
+// (and a change to the days charged is cleared). check: work it out and report clashes without saving.
+export type MoveClash = { reference: string; customerName: string; plate: string; pickup: string; returnOn: string; pickTime: string; retTime: string };
+export async function moveJobDates(
+  raw: { bookingId?: unknown; pickup?: unknown; returnOn?: unknown; pickTime?: unknown; retTime?: unknown; approve?: unknown; note?: unknown; check?: unknown },
+  by: string,
+) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const bookingId = String(raw.bookingId ?? "");
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) throw staffError("That job was not found.", 404);
+  const pickup = String(raw.pickup ?? "").trim();
+  const returnOn = String(raw.returnOn ?? "").trim();
+  const pickTime = String(raw.pickTime ?? "").trim();
+  const retTime = String(raw.retTime ?? "").trim();
+  if (dayNumber(pickup) === null || dayNumber(returnOn) === null) throw staffError("Enter the pick-up and return dates.", 400);
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(pickTime) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(retTime)) throw staffError("Enter the pick-up and return times.", 400);
+  if (returnOn < pickup || (returnOn === pickup && retTime <= pickTime)) throw staffError("The return must be after the pick-up.", 400);
+  const days = hireDays(pickup, returnOn, pickTime, retTime);
+  if (days > 366) throw staffError("A hire can be 366 days at most.", 400);
+  const check = raw.check === true;
+  const approve = raw.approve === true;
+  const note = String(raw.note ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    type Row = {
+      id: string; reference: string; parent_id: string | null; status: string; vehicle_id: string | null; customer_name: string;
+      pickup_on: string; return_on: string; pickup_time: string; return_time: string; days: number;
+      hire_total: number; insurance_total: number; days_charged: unknown;
+    };
+    const cols = `id::text, reference, parent_id::text, status, vehicle_id, customer_name, pickup_on::text, return_on::text,
+                  LEFT(pickup_time::text, 5) AS pickup_time, LEFT(return_time::text, 5) AS return_time, days, hire_total, insurance_total, days_charged`;
+    const row = (await client.query<Row>(`SELECT ${cols} FROM bookings WHERE id = $1 FOR UPDATE`, [bookingId])).rows[0];
+    if (!row) throw staffError("That job was not found.", 404);
+    if (row.status !== "pending" && row.status !== "confirmed") throw staffError("Only held or paid hires can be moved.", 409);
+    if (pickup === row.pickup_on && returnOn === row.return_on && pickTime === row.pickup_time && retTime === row.return_time) {
+      throw staffError("Those are the dates it has already.", 400);
+    }
+    const shift = (dayNumber(pickup) as number) - (dayNumber(row.pickup_on) as number);
+    // The rows that move: this one, and for a main booking its other cars (by the same number of days).
+    const moves: { row: Row; pickup: string; returnOn: string; pickTime: string; retTime: string }[] = [{ row, pickup, returnOn, pickTime, retTime }];
+    const short = (d: string) => formatDayShort(d);
+    if (row.parent_id) {
+      const parent = (await client.query<{ pickup_on: string; return_on: string }>(`SELECT pickup_on::text, return_on::text FROM bookings WHERE id = $1 FOR UPDATE`, [row.parent_id])).rows[0];
+      if (parent && (pickup < parent.pickup_on || returnOn > parent.return_on)) {
+        throw staffError("This car must be used within its booking's hire (" + short(parent.pickup_on) + " to " + short(parent.return_on) + "). Move the main booking's dates first.", 400);
+      }
+    } else {
+      const others = await client.query<Row>(`SELECT ${cols} FROM bookings WHERE parent_id = $1 AND status <> 'cancelled' FOR UPDATE`, [bookingId]);
+      for (const x of others.rows) {
+        const xp = shift ? addDays(x.pickup_on, shift) : x.pickup_on;
+        const xr = shift ? addDays(x.return_on, shift) : x.return_on;
+        if (xp < pickup || xr > returnOn) {
+          throw staffError(
+            "The " + (x.reference || "other car") + " car (" + short(xp) + " to " + short(xr) + ") would be outside the new dates. Change or remove that car first.",
+            400,
+          );
+        }
+        if (shift) moves.push({ row: x, pickup: xp, returnOn: xr, pickTime: x.pickup_time, retTime: x.return_time });
+      }
+    }
+    // Clashes: other held or paid bookings on the same car over the new dates (not this booking's own cars).
+    const clashes: MoveClash[] = [];
+    const clashedIds = new Set<string>();
+    const moving = moves.map((m) => m.row.id);
+    for (const m of moves) {
+      if (!m.row.vehicle_id) continue;
+      const found = await client.query<{ reference: string; customer_name: string; pickup_on: string; return_on: string; pickup_time: string; return_time: string }>(
+        `SELECT reference, customer_name, pickup_on::text, return_on::text, LEFT(pickup_time::text, 5) AS pickup_time, LEFT(return_time::text, 5) AS return_time
+         FROM bookings
+         WHERE vehicle_id = $1 AND NOT (id = ANY($2::uuid[])) AND status IN ('pending', 'confirmed')
+           AND pickup_on < $4::date
+           AND $3::date < CASE WHEN return_on > pickup_on THEN return_on ELSE pickup_on + 1 END
+         ORDER BY pickup_on`,
+        [m.row.vehicle_id, moving, m.pickup, exclusiveEnd(m.pickup, m.returnOn)],
+      );
+      const plate = vehicleById(m.row.vehicle_id)?.plate || "";
+      if (found.rows.length) clashedIds.add(m.row.id);
+      for (const c of found.rows) {
+        clashes.push({ reference: c.reference, customerName: c.customer_name, plate, pickup: c.pickup_on, returnOn: c.return_on, pickTime: c.pickup_time, retTime: c.return_time });
+      }
+    }
+    // The charge for this car: the same for the same length; otherwise the same price per day.
+    const out = Math.max(1, Number(row.days));
+    const saved = (row.days_charged && typeof row.days_charged === "object" ? row.days_charged : null) as Record<string, unknown> | null;
+    const sameLength = days === out;
+    const fullHire = saved ? Number(saved.fullHire) : Number(row.hire_total);
+    const fullInsurance = saved ? Number(saved.fullInsurance) : Number(row.insurance_total);
+    const hire = sameLength ? Number(row.hire_total) : Math.round((fullHire * days) / out);
+    const insurance = sameLength ? Number(row.insurance_total) : Math.round((fullInsurance * days) / out);
+    const delta = hire + insurance - Number(row.hire_total) - Number(row.insurance_total);
+    const result = {
+      ok: true,
+      reference: row.reference,
+      days,
+      was: out,
+      charge: hire + insurance,
+      chargeWas: Number(row.hire_total) + Number(row.insurance_total),
+      clearsDaysCharged: Boolean(saved) && !sameLength,
+      carsMoved: moves.length - 1,
+      clashes,
+      total: null as number | null,
+    };
+    if (check) {
+      await client.query("ROLLBACK");
+      return result;
+    }
+    if (clashes.length && !approve) {
+      throw staffError("Those dates overlap " + clashes.map((c) => c.reference).join(", ") + ". Tick \"Move it anyway\" and give a reason to overlap.", 409);
+    }
+    if (clashes.length && note.length < 3) throw staffError("Add a short reason for the overlap.", 400);
+    const target = row.parent_id || bookingId;
+    const m = (await client.query<{ total_due: number; amount_paid: number; discount: number; delivery_fee: number | null }>(
+      `SELECT total_due, amount_paid, discount, delivery_fee FROM bookings WHERE id = $1 FOR UPDATE`,
+      [target],
+    )).rows[0];
+    const newTotal = Number(m.total_due) + delta;
+    if (!row.parent_id && Number(m.discount || 0) > hire + insurance + Number(m.delivery_fee || 0)) {
+      throw staffError("The discount of " + ksh(Number(m.discount)) + " is more than the new price. Lower or remove the discount first.", 400);
+    }
+    if (Number(m.amount_paid) > newTotal) {
+      throw staffError(ksh(Number(m.amount_paid)) + " has already been paid, more than the new total of " + ksh(newTotal) + ". Correct the payment first.", 400);
+    }
+    const snapshot = await invoiceSnapshot(client, target);
+    const who = by.slice(0, 60);
+    const when = (p: string, pt: string, r: string, rt: string) => short(p) + " " + pt + " – " + short(r) + " " + rt;
+    const before = when(row.pickup_on, row.pickup_time, row.return_on, row.return_time);
+    const after = when(pickup, pickTime, returnOn, retTime);
+    for (const mv of moves) {
+      const mine = mv.row.id === bookingId;
+      const mvDays = mine ? days : Number(mv.row.days);
+      await client.query(
+        `UPDATE bookings
+         SET pickup_on = $2, return_on = $3, pickup_time = $4, return_time = $5, days = $6,
+             hire_total = $7, insurance_total = $8, days_charged = CASE WHEN $9::boolean THEN days_charged ELSE NULL END,
+             overlap_approved = CASE WHEN $10::boolean THEN true ELSE overlap_approved END,
+             overlap_note = CASE WHEN $10::boolean THEN $11 ELSE overlap_note END,
+             overlap_by = CASE WHEN $10::boolean THEN $12 ELSE overlap_by END,
+             staff_note = LEFT(staff_note || $13, 500)
+         WHERE id = $1`,
+        [
+          mv.row.id, mv.pickup, mv.returnOn, mv.pickTime, mv.retTime, mvDays,
+          mine ? hire : Number(mv.row.hire_total), mine ? insurance : Number(mv.row.insurance_total),
+          !mine || sameLength, clashedIds.has(mv.row.id), note, who,
+          " · Dates moved from " + when(mv.row.pickup_on, mv.row.pickup_time, mv.row.return_on, mv.row.return_time) + " to " +
+            when(mv.pickup, mv.pickTime, mv.returnOn, mv.retTime) + " by " + who + " on " + todayNairobi() +
+            (clashedIds.has(mv.row.id) ? " (overlap approved: " + note + ")" : "") + ".",
+        ],
+      );
+    }
+    if (delta) await client.query(`UPDATE bookings SET total_due = total_due + $2 WHERE id = $1`, [target, delta]);
+    await recordInvoiceRevision(client, target, snapshot, by, [
+      (row.parent_id ? row.reference + " d" : "D") + "ates moved: " + before + " → " + after + (moves.length > 1 ? " (other cars moved with it)" : ""),
+    ]);
+    await client.query("COMMIT");
+    result.total = newTotal;
+    await syncContract(target, by, true);
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 // Staff enter or correct a job's fuel and odometer readings and notes. A mileage-in reading higher than the
@@ -3450,32 +3949,217 @@ function checkedStaffCredentials(username: string, password: string) {
   return name;
 }
 
+function checkedStaffEmail(emailRaw: unknown) {
+  const email = String(emailRaw || "")
+    .trim()
+    .toLowerCase();
+  if (!email || email.length > 160 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw staffError("Enter a valid email address for password recovery.", 400);
+  }
+  return email;
+}
+
 export async function listStaff() {
   await ensureReady();
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
-  const result = await db.query<{ username: string; role: string }>("SELECT username, role FROM staff_users ORDER BY username");
-  return result.rows.map((row) => ({ username: row.username, role: row.role === "askari" ? "askari" : "staff" }));
+  const result = await db.query<{ username: string; role: string; email: string }>(
+    "SELECT username, role, email FROM staff_users ORDER BY username",
+  );
+  return result.rows.map((row) => ({
+    username: row.username,
+    role: row.role === "askari" ? "askari" : "staff",
+    email: String(row.email || ""),
+  }));
 }
 
-export async function createStaff(username: string, password: string, roleRaw: unknown = "staff") {
+export async function createStaff(username: string, password: string, roleRaw: unknown = "staff", emailRaw: unknown = "") {
   await ensureReady();
   const db = pool();
   if (!db) throw new Error("DATABASE_URL is not set");
   const name = checkedStaffCredentials(username, password);
+  const email = checkedStaffEmail(emailRaw);
   const role = roleRaw === "askari" ? "askari" : "staff";
   const { salt, hash } = hashPassword(password);
   try {
-    await db.query("INSERT INTO staff_users (username, password_hash, salt, role) VALUES ($1, $2, $3, $4)", [name, hash, salt, role]);
+    await db.query("INSERT INTO staff_users (username, password_hash, salt, role, email) VALUES ($1, $2, $3, $4, $5)", [
+      name,
+      hash,
+      salt,
+      role,
+      email,
+    ]);
   } catch (error) {
     if ((error as { code?: string }).code === "23505") {
-      const taken = new Error("That username is already in use.");
+      const detail = String((error as { detail?: string }).detail || "");
+      const taken = new Error(detail.toLowerCase().includes("email") ? "That email is already on another account." : "That username is already in use.");
       (taken as Error & { status?: number }).status = 409;
       throw taken;
     }
     throw error;
   }
+  return { username: name, email };
+}
+
+// Desk staff set a new password for an existing username (themselves or a teammate).
+// keepToken leaves the caller's current session open when they change their own password.
+export async function setStaffPassword(username: string, password: string, keepToken?: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const name = checkedStaffCredentials(username, password);
+  const { salt, hash } = hashPassword(password);
+  const updated = await db.query<{ id: number }>(
+    `UPDATE staff_users SET password_hash = $2, salt = $3 WHERE username = $1 RETURNING id`,
+    [name, hash, salt],
+  );
+  if (!updated.rows[0]) throw staffError("That username was not found.", 404);
+  const staffId = updated.rows[0].id;
+  if (keepToken) {
+    await db.query("DELETE FROM staff_sessions WHERE staff_id = $1 AND token_hash <> $2", [staffId, tokenHash(keepToken)]);
+  } else {
+    await db.query("DELETE FROM staff_sessions WHERE staff_id = $1", [staffId]);
+  }
+  await db.query("DELETE FROM staff_login_failures WHERE username = $1", [name]);
+  await db.query("DELETE FROM staff_password_resets WHERE staff_id = $1", [staffId]);
   return { username: name };
+}
+
+export async function setStaffEmail(username: string, emailRaw: unknown) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const name = username.trim().toLowerCase();
+  if (!/^[a-z0-9._-]{3,40}$/.test(name)) throw staffError("That username was not found.", 404);
+  const email = checkedStaffEmail(emailRaw);
+  try {
+    const updated = await db.query<{ username: string }>(
+      `UPDATE staff_users SET email = $2 WHERE username = $1 RETURNING username`,
+      [name, email],
+    );
+    if (!updated.rows[0]) throw staffError("That username was not found.", 404);
+  } catch (error) {
+    if ((error as { code?: string }).code === "23505") {
+      throw staffError("That email is already on another account.", 409);
+    }
+    throw error;
+  }
+  return { username: name, email };
+}
+
+// Forgot password: email a one-hour link. Always the same reply when mail is configured, so addresses can't be probed.
+export async function requestStaffPasswordReset(emailRaw: unknown, origin: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  if (!staffMailConfigured() && process.env.NODE_ENV === "production") {
+    throw staffError(
+      "Email recovery is not set up yet. Add RESEND_API_KEY in Vercel, or ask a desk user to set a new password under Team.",
+      503,
+    );
+  }
+  const email = String(emailRaw || "")
+    .trim()
+    .toLowerCase()
+    .slice(0, 160);
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw staffError("Enter the email address on your hire desk account.", 400);
+  }
+  if (!origin) {
+    throw staffError("The reset link could not be built. Try again from the hire desk sign-in page.", 400);
+  }
+
+  await db.query(`DELETE FROM staff_reset_requests WHERE at < now() - interval '1 day'`);
+  const recent = await db.query<{ n: number }>(
+    `SELECT COUNT(*)::int AS n FROM staff_reset_requests WHERE email = $1 AND at > now() - interval '1 hour'`,
+    [email],
+  );
+  if (recent.rows[0].n >= RESET_LIMIT) {
+    throw staffError("Too many reset emails. Please wait an hour and try again.", 429);
+  }
+  await db.query(`INSERT INTO staff_reset_requests (email) VALUES ($1)`, [email]);
+
+  const found = await db.query<{ id: number; username: string }>(
+    `SELECT id, username FROM staff_users WHERE lower(email) = $1`,
+    [email],
+  );
+  const row = found.rows[0];
+  if (!row) {
+    return { message: RESET_SENT_MESSAGE };
+  }
+
+  const token = crypto.randomBytes(32).toString("hex");
+  const expires = new Date(Date.now() + RESET_HOURS * 3600000);
+  await db.query(`DELETE FROM staff_password_resets WHERE staff_id = $1 OR expires_at < now()`, [row.id]);
+  await db.query(`INSERT INTO staff_password_resets (token_hash, staff_id, expires_at) VALUES ($1, $2, $3)`, [
+    tokenHash(token),
+    row.id,
+    expires.toISOString(),
+  ]);
+
+  const link = origin.replace(/\/$/, "") + "/manage/reset?token=" + token;
+  const mail = await sendStaffEmail({
+    to: email,
+    subject: "Reset your Chequered Flag hire desk password",
+    text:
+      "Hello " +
+      row.username +
+      ",\n\n" +
+      "Use this link to choose a new hire desk password. It works for one hour and only once:\n\n" +
+      link +
+      "\n\n" +
+      "If you did not ask for this, you can ignore this email.\n\n" +
+      "The Chequered Flag hire desk",
+  });
+
+  return {
+    message: RESET_SENT_MESSAGE,
+    // Local/dev only: when Resend is not configured the link is logged and returned so we can test the page.
+    ...(mail.logged && process.env.NODE_ENV !== "production" ? { devLink: link } : {}),
+  };
+}
+
+export async function passwordResetTokenOk(token: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const raw = String(token || "").trim();
+  if (!/^[a-f0-9]{64}$/i.test(raw)) return false;
+  const found = await db.query<{ n: number }>(
+    `SELECT COUNT(*)::int AS n FROM staff_password_resets WHERE token_hash = $1 AND expires_at > now()`,
+    [tokenHash(raw)],
+  );
+  return found.rows[0].n > 0;
+}
+
+export async function resetStaffPasswordWithToken(tokenRaw: unknown, password: string) {
+  await ensureReady();
+  const db = pool();
+  if (!db) throw new Error("DATABASE_URL is not set");
+  const token = String(tokenRaw || "").trim();
+  if (!/^[a-f0-9]{64}$/i.test(token)) {
+    throw staffError("That reset link is not valid. Request a new one from the sign-in page.", 400);
+  }
+  if (password.length < 8 || password.length > 200) {
+    throw staffError("Use a password of 8 to 200 characters.", 400);
+  }
+  const { salt, hash } = hashPassword(password);
+  const found = await db.query<{ staff_id: number; username: string }>(
+    `SELECT r.staff_id, u.username
+     FROM staff_password_resets r
+     JOIN staff_users u ON u.id = r.staff_id
+     WHERE r.token_hash = $1 AND r.expires_at > now()`,
+    [tokenHash(token)],
+  );
+  const row = found.rows[0];
+  if (!row) {
+    throw staffError("That reset link has expired or was already used. Request a new one from the sign-in page.", 400);
+  }
+  await db.query(`UPDATE staff_users SET password_hash = $2, salt = $3 WHERE id = $1`, [row.staff_id, hash, salt]);
+  await db.query(`DELETE FROM staff_password_resets WHERE staff_id = $1`, [row.staff_id]);
+  await db.query(`DELETE FROM staff_sessions WHERE staff_id = $1`, [row.staff_id]);
+  await db.query(`DELETE FROM staff_login_failures WHERE username = $1`, [row.username]);
+  return { username: row.username };
 }
 
 export async function loginStaff(username: string, password: string) {
@@ -3914,11 +4598,11 @@ export function invoiceChanges(before: InvoiceSnapshot, after: InvoiceSnapshot):
 }
 
 // Called inside the edit's transaction. Only bookings that already have an invoice number get a new version.
-async function recordInvoiceRevision(client: PoolClient, id: string, before: InvoiceSnapshot | null, by: string) {
+async function recordInvoiceRevision(client: PoolClient, id: string, before: InvoiceSnapshot | null, by: string, also: string[] = []) {
   if (!before || before.invoice_number === null) return;
   const after = await invoiceSnapshot(client, id);
   if (!after) return;
-  const changes = invoiceChanges(before, after);
+  const changes = [...also, ...invoiceChanges(before, after)];
   if (!changes.length) return;
   const bumped = await client.query<{ invoice_version: number }>(
     `UPDATE bookings SET invoice_version = invoice_version + 1, invoice_revised_on = $2::date WHERE id = $1 RETURNING invoice_version`,
@@ -3943,7 +4627,7 @@ async function invoicedBookings(where: string, params: unknown[], withProforma =
             days, daily_rate, hire_total, insurance_total, delivery_fee, total_due,
             ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
             source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
-            overlap_approved, overlap_note, overlap_by, insurer, customer_pin, invoice_number, invoice_date::text, proforma_number, proforma_date::text,
+            overlap_approved, overlap_note, overlap_by, insurer, days_charged, customer_pin, invoice_number, invoice_date::text, proforma_number, proforma_date::text,
             invoice_version, invoice_revised_on::text, ${INVOICE_REVISIONS_SQL},
             EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation
      FROM bookings WHERE ${withProforma ? "(invoice_number IS NOT NULL OR proforma_number IS NOT NULL)" : "invoice_number IS NOT NULL"} AND ${where}
@@ -4018,7 +4702,7 @@ async function listBookingById(id: string): Promise<StaffBooking | null> {
             days, daily_rate, hire_total, insurance_total, delivery_fee, total_due,
             ooh, ooh_note, mpesa_code, status, staff_note, created_at, amount_paid, payment_log, price_set_by,
             source, COALESCE(held_at, created_at) AS held_at, discount, discount_note, discount_by, discount_at,
-            overlap_approved, overlap_note, overlap_by, insurer, customer_pin, invoice_number, invoice_date::text, proforma_number, proforma_date::text,
+            overlap_approved, overlap_note, overlap_by, insurer, days_charged, customer_pin, invoice_number, invoice_date::text, proforma_number, proforma_date::text,
             invoice_version, invoice_revised_on::text, ${INVOICE_REVISIONS_SQL},
             EXISTS (SELECT 1 FROM insurer_authorisations a WHERE a.booking_id = bookings.id) AS has_authorisation
      FROM bookings WHERE id = $1`,
@@ -4708,7 +5392,7 @@ async function attachExtras(bookings: StaffBooking[]): Promise<StaffBooking[]> {
   if (!db || !bookings.length) return bookings;
   const result = await db.query(
     `SELECT id::text, parent_id::text, vehicle_id, model_name, pickup_on::text, return_on::text, pickup_time, return_time,
-            days, hire_total, staff_note
+            days, hire_total, staff_note, extra_kind, days_charged
      FROM bookings
      WHERE parent_id = ANY($1::uuid[]) AND status <> 'cancelled'
      ORDER BY pickup_on, pickup_time`,
@@ -4730,6 +5414,7 @@ async function attachExtras(bookings: StaffBooking[]): Promise<StaffBooking[]> {
       retTime: String(row.return_time),
       days: Number(row.days),
       charge: Number(row.hire_total),
+      daysCharged: mapDaysCharged(row.days_charged),
       note: String(row.staff_note || ""),
       // Cars added before 14 Dec 2026 have no kind: free ones were replacements.
       kind: row.extra_kind === "replacement" || (!row.extra_kind && Number(row.hire_total) === 0) ? "replacement" : "extra",

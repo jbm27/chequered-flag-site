@@ -1,14 +1,15 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { addDays, balanceOf, dayNumber, exclusiveEnd, formatDay, insurerAuthorised, ksh, todayNairobi, type PublicBookingResult, type StaffBooking, type VehicleCategory } from "../lib/hire";
+import { addDays, balanceOf, dayNumber, daysChargedLabel, exclusiveEnd, formatDay, insurerAuthorised, ksh, todayNairobi, type PublicBookingResult, type StaffBooking, type VehicleCategory } from "../lib/hire";
 import DeskAddBooking from "./DeskAddBooking";
 import DeskEditBooking from "./DeskEditBooking";
 import DeskExtraVehicles from "./DeskExtraVehicles";
 import DeskContract from "./DeskContract";
 import DeskVehicleEdit from "./DeskVehicleEdit";
 import DeskFleetManage, { RemoveVehicle } from "./DeskFleetManage";
-import DeskVehicleJobs from "./DeskVehicleJobs";
+import DeskVehicleJobs, { DaysCharged } from "./DeskVehicleJobs";
+import DeskQuickActions from "./DeskQuickActions";
 import DeskMatchPayment from "./DeskMatchPayment";
 import DeskBell from "./DeskBell";
 import DeskCalendarLink from "./DeskCalendarLink";
@@ -22,7 +23,7 @@ import { useCalendarScroll } from "./useCalendarScroll";
 import { bookingCodes, duplicateCodes, looksLikeMpesaCode, normaliseCode } from "../lib/payments";
 import DeskCustomers, { type LicenceOnFileRow } from "./DeskCustomers";
 import DeskPerformance from "./DeskPerformance";
-import { canCorrectReport, canManageCompanies, canManageDiscountCodes, canManageFleet, canSetInvoiceNumbers, canSeePerformance, canUseCalendarLink } from "../lib/access";
+import { canCorrectReport, canManageCompanies, canManageDiscountCodes, canManageFleet, canSetInvoiceNumbers, canOverrideWorkshop, canSeePerformance, canUseCalendarLink } from "../lib/access";
 import DeskDocuments from "./DeskDocuments";
 import WorkshopHistory from "./WorkshopHistory";
 import { InvoiceNumberEditing, VehicleInvoices } from "./DeskInvoices";
@@ -51,6 +52,14 @@ export type DeskVehicle = {
   notes?: string;
   updatedAt?: string; // when the record was last saved (ISO)
   updatedBy?: string;
+  // From the workshop app: a job card that is not completed keeps the car off hire.
+  workshop?: {
+    inWorkshop: boolean;
+    jobs: { jobNumber: string | null; status: string | null; since: string | null; dueDate: string | null }[];
+    odometerKm: number | null;
+    odometerAt: string | null;
+    odometerSource: string;
+  } | null;
 };
 
 type Chip = { label: string; bg: string; fg: string; bd: string };
@@ -229,10 +238,15 @@ export default function HireDesk() {
   const T = num(today);
 
   const [ready, setReady] = useState<boolean | null>(null);
+  const [emailReset, setEmailReset] = useState(false);
   const [username, setUsername] = useState("");
   const [signedIn, setSignedIn] = useState("");
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState("");
+  const [authNotice, setAuthNotice] = useState("");
+  const [forgotMode, setForgotMode] = useState(false);
+  const [forgotEmail, setForgotEmail] = useState("");
+  const [forgotBusy, setForgotBusy] = useState(false);
   const [bookings, setBookings] = useState<StaffBooking[]>([]);
   const [fleet, setFleet] = useState<DeskVehicle[]>([]);
   const [licences, setLicences] = useState<LicenceOnFileRow[]>([]);
@@ -242,7 +256,7 @@ export default function HireDesk() {
   const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(true);
 
-  const [team, setTeam] = useState<{ username: string; role: string }[]>([]);
+  const [team, setTeam] = useState<{ username: string; role: string; email: string }[]>([]);
   const [memberRole, setMemberRole] = useState<"staff" | "askari">("staff");
   // "askari": the gate log only (GateLog). "staff": the whole desk.
   const [role, setRole] = useState("");
@@ -253,11 +267,19 @@ export default function HireDesk() {
   const [view, setView] = useState<SectionKey | "all">("calendar");
   const [menuOpen, setMenuOpen] = useState(false);
   const [memberName, setMemberName] = useState("");
+  const [memberEmail, setMemberEmail] = useState("");
   const [memberPassword, setMemberPassword] = useState("");
   const [memberPasswordAgain, setMemberPasswordAgain] = useState("");
+  const [resetName, setResetName] = useState("");
+  const [resetPassword, setResetPassword] = useState("");
+  const [resetPasswordAgain, setResetPasswordAgain] = useState("");
+  const [emailName, setEmailName] = useState("");
+  const [emailValue, setEmailValue] = useState("");
   const [teamError, setTeamError] = useState("");
   const [teamNotice, setTeamNotice] = useState("");
   const [addingMember, setAddingMember] = useState(false);
+  const [resettingPassword, setResettingPassword] = useState(false);
+  const [savingEmail, setSavingEmail] = useState(false);
   const [showTeam, setShowTeam] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
   const [editingId, setEditingId] = useState("");
@@ -277,6 +299,8 @@ export default function HireDesk() {
   });
   const [selectedId, setSelectedId] = useState("");
   const [detailOpen, setDetailOpen] = useState(true);
+  // Quick buttons: the calendar bar that was clicked (Homer, 21 Dec 2026).
+  const [quick, setQuick] = useState<{ id: string; anchor: HTMLElement } | null>(null);
   const [offset, setOffset] = useState(0);
   const [availOffset, setAvailOffset] = useState(0);
   // Drag, or use the mouse wheel over the dates, to move through the calendars (useCalendarScroll).
@@ -286,6 +310,11 @@ export default function HireDesk() {
   const [after, setAfter] = useState(1);
   const [type, setType] = useState<(typeof TYPES)[number]["id"]>("all");
   const [hideIdle, setHideIdle] = useState(true);
+  // Zoomed out (Homer, 15 Dec 2026): smaller rows so more vehicles fit on the screen. Always opens at the standard size.
+  const [zoomedOut, setZoomedOut] = useState(false);
+  const Z = zoomedOut
+    ? { bar: 15, gapMulti: 5, gapOne: 2, top: 2, buffer: 3, handover: 3, col: 180, font: 10 }
+    : { bar: 30, gapMulti: 12, gapOne: 4, top: 6, buffer: 8, handover: 6, col: 200, font: 13 };
   const [calQuery, setCalQuery] = useState("");
   const [tableFilter, setTableFilter] = useState<(typeof TABLE_FILTERS)[number]["id"]>("pending");
   // Where the booking was made (Homer, 8 Dec 2026): on the website, or added on the back end (the desk).
@@ -312,6 +341,7 @@ export default function HireDesk() {
       return;
     }
     setReady(Boolean(body.ready));
+    setEmailReset(Boolean(body.emailReset));
     setRole(body.authenticated ? body.role || "staff" : "");
     setSignedIn(body.authenticated ? body.username : "");
     setLoading(false);
@@ -420,6 +450,7 @@ export default function HireDesk() {
   async function signIn(event: React.FormEvent) {
     event.preventDefault();
     setAuthError("");
+    setAuthNotice("");
     const response = await fetch("/api/hire/session", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -435,6 +466,28 @@ export default function HireDesk() {
     setSignedIn(body.username);
   }
 
+  async function requestReset(event: React.FormEvent) {
+    event.preventDefault();
+    setAuthError("");
+    setAuthNotice("");
+    setForgotBusy(true);
+    const response = await fetch("/api/hire/session/forgot", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: forgotEmail }),
+    });
+    const body = await response.json();
+    setForgotBusy(false);
+    if (!response.ok) {
+      setAuthError(body.error || "The reset email could not be sent.");
+      return;
+    }
+    setAuthNotice(body.message || "If that email belongs to a hire desk account, a reset link has been sent.");
+    if (body.devLink) {
+      setAuthNotice((body.message || "Reset link ready for local testing:") + " " + body.devLink);
+    }
+  }
+
   async function signOut() {
     await fetch("/api/hire/session", { method: "DELETE" });
     setSignedIn("");
@@ -447,6 +500,12 @@ export default function HireDesk() {
     setTeam([]);
     setTeamNotice("");
     setTeamError("");
+    setResetName("");
+    setResetPassword("");
+    setResetPasswordAgain("");
+    setEmailName("");
+    setEmailValue("");
+    setMemberEmail("");
   }
 
   async function addMember(event: React.FormEvent) {
@@ -461,7 +520,7 @@ export default function HireDesk() {
     const response = await fetch("/api/hire/staff/team", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: memberName, password: memberPassword, role: memberRole }),
+      body: JSON.stringify({ username: memberName, password: memberPassword, role: memberRole, email: memberEmail }),
     });
     const body = await response.json();
     setAddingMember(false);
@@ -475,9 +534,65 @@ export default function HireDesk() {
     }
     setTeam(body.team || []);
     setMemberName("");
+    setMemberEmail("");
     setMemberPassword("");
     setMemberPasswordAgain("");
     setTeamNotice(body.username + " can now sign in on this page.");
+  }
+
+  async function saveMemberEmail(event: React.FormEvent) {
+    event.preventDefault();
+    setTeamError("");
+    setTeamNotice("");
+    setSavingEmail(true);
+    const response = await fetch("/api/hire/staff/team", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: emailName || signedIn, email: emailValue }),
+    });
+    const body = await response.json();
+    setSavingEmail(false);
+    if (response.status === 401) {
+      setSignedIn("");
+      return;
+    }
+    if (!response.ok) {
+      setTeamError(body.error || "That email could not be saved.");
+      return;
+    }
+    setTeam(body.team || []);
+    setEmailValue("");
+    setTeamNotice("Recovery email saved for " + body.username + ".");
+  }
+
+  async function setMemberPasswordForm(event: React.FormEvent) {
+    event.preventDefault();
+    setTeamError("");
+    setTeamNotice("");
+    if (resetPassword !== resetPasswordAgain) {
+      setTeamError("Type the same new password in both boxes.");
+      return;
+    }
+    setResettingPassword(true);
+    const response = await fetch("/api/hire/staff/team", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: resetName || signedIn, password: resetPassword }),
+    });
+    const body = await response.json();
+    setResettingPassword(false);
+    if (response.status === 401) {
+      setSignedIn("");
+      return;
+    }
+    if (!response.ok) {
+      setTeamError(body.error || "That password could not be updated.");
+      return;
+    }
+    setTeam(body.team || []);
+    setResetPassword("");
+    setResetPasswordAgain("");
+    setTeamNotice("Password updated for " + body.username + ". They can sign in with the new password.");
   }
 
   function needsDeliveryPrice(booking: StaffBooking) {
@@ -976,30 +1091,104 @@ export default function HireDesk() {
                 {authError || "Add HIRE_STAFF_USERNAME and HIRE_STAFF_PASSWORD in Vercel, then redeploy, before signing in."}
               </p>
             )}
-            <form onSubmit={signIn} className="mt-5 space-y-4">
-              <label className="block text-sm">
-                <span className="mb-1.5 block text-[13px] text-[#595959]">Username</span>
-                <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" className={input + " h-11"} />
-              </label>
-              <label className="block text-sm">
-                <span className="mb-1.5 block text-[13px] text-[#595959]">Password</span>
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  autoComplete="current-password"
-                  className={input + " h-11"}
-                />
-              </label>
-              {authError && ready !== false && (
-                <p className="text-sm font-bold text-[#a50e0e]" role="alert">
-                  {authError}
+            {!forgotMode ? (
+              <form onSubmit={signIn} className="mt-5 space-y-4">
+                <label className="block text-sm">
+                  <span className="mb-1.5 block text-[13px] text-[#595959]">Username</span>
+                  <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" className={input + " h-11"} />
+                </label>
+                <label className="block text-sm">
+                  <span className="mb-1.5 block text-[13px] text-[#595959]">Password</span>
+                  <input
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    autoComplete="current-password"
+                    className={input + " h-11"}
+                  />
+                </label>
+                {authError && ready !== false && (
+                  <p className="text-sm font-bold text-[#a50e0e]" role="alert">
+                    {authError}
+                  </p>
+                )}
+                {authNotice && (
+                  <p className="text-sm font-bold text-[#0d5a2a]" role="status">
+                    {authNotice}
+                  </p>
+                )}
+                <button type="submit" className={btnDark + " min-h-[44px] w-full uppercase tracking-[1px]"}>
+                  Sign in
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={requestReset} className="mt-5 space-y-4">
+                <p className="text-sm leading-relaxed text-[#3f3f3f]">
+                  Enter the email address on your hire desk account. We&apos;ll send a link to choose a new password.
                 </p>
-              )}
-              <button type="submit" className={btnDark + " min-h-[44px] w-full uppercase tracking-[1px]"}>
-                Sign in
-              </button>
-            </form>
+                <label className="block text-sm">
+                  <span className="mb-1.5 block text-[13px] text-[#595959]">Email</span>
+                  <input
+                    type="email"
+                    value={forgotEmail}
+                    onChange={(e) => setForgotEmail(e.target.value)}
+                    autoComplete="email"
+                    className={input + " h-11"}
+                  />
+                </label>
+                {authError && (
+                  <p className="text-sm font-bold text-[#a50e0e]" role="alert">
+                    {authError}
+                  </p>
+                )}
+                {authNotice && (
+                  <p className="break-all text-sm font-bold text-[#0d5a2a]" role="status">
+                    {authNotice}
+                  </p>
+                )}
+                <button type="submit" disabled={forgotBusy} className={btnDark + " min-h-[44px] w-full uppercase tracking-[1px]"}>
+                  {forgotBusy ? "Sending…" : "Send reset link"}
+                </button>
+              </form>
+            )}
+            {ready !== false && (
+              <div className="mt-4 space-y-2 text-[13px] leading-relaxed text-[#595959]">
+                {emailReset && (
+                  <p>
+                    {forgotMode ? (
+                      <button
+                        type="button"
+                        className="font-bold underline"
+                        onClick={() => {
+                          setForgotMode(false);
+                          setAuthError("");
+                          setAuthNotice("");
+                        }}
+                      >
+                        Back to sign in
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="font-bold underline"
+                        onClick={() => {
+                          setForgotMode(true);
+                          setAuthError("");
+                          setAuthNotice("");
+                        }}
+                      >
+                        Forgotten password?
+                      </button>
+                    )}{" "}
+                    We email a one-hour link to the address saved on your account.
+                  </p>
+                )}
+                <p>
+                  Admin lockout: set a new password in Vercel with HIRE_STAFF_FORCE_PASSWORD (see .env.example), redeploy
+                  once, sign in, then remove that setting and redeploy again.
+                </p>
+              </div>
+            )}
           </div>
         </main>
       </div>
@@ -1155,9 +1344,10 @@ export default function HireDesk() {
               <div>
                 <h2 className="text-[22px] font-bold tracking-[-0.02em]">Team</h2>
                 <p className="mt-1 text-sm text-[#595959]">
-                  Add a username for someone else. They sign in on this same page. Desk staff see the whole desk and can
-                  confirm payments. An Askari login only sees the gate log: the hire cars going out and coming back, to
-                  write down their mileage and fuel. It can't see prices, customers&apos; contact details or payments.
+                  Add a username and recovery email for someone else. They sign in on this same page. Desk staff see the
+                  whole desk and can confirm payments. An Askari login only sees the gate log: the hire cars going out
+                  and coming back, to write down their mileage and fuel. It can&apos;t see prices, customers&apos; contact
+                  details or payments. Staff with an email on file can reset a forgotten password from the sign-in page.
                 </p>
               </div>
               <button type="button" onClick={() => setShowTeam(false)} className={btnLight}>
@@ -1165,20 +1355,35 @@ export default function HireDesk() {
               </button>
             </div>
             {team.length > 0 && (
-              <ul className="mt-3 flex flex-wrap gap-2">
+              <ul className="mt-3 space-y-2">
                 {team.map((member) => (
-                  <li key={member.username} className="rounded-full border border-[#dadce0] px-3 py-1 text-sm">
-                    {member.username}
-                    {member.username === signedIn ? " (you)" : ""}
+                  <li key={member.username} className="rounded-lg border border-[#dadce0] px-3 py-2 text-sm">
+                    <span className="font-bold">
+                      {member.username}
+                      {member.username === signedIn ? " (you)" : ""}
+                    </span>
                     {member.role === "askari" && <span className="ml-1 font-bold text-[#174ea6]">· Askari, gate log only</span>}
+                    <span className="mt-0.5 block text-[13px] text-[#595959]">
+                      {member.email || "No recovery email yet — they can’t use Forgot password until one is saved."}
+                    </span>
                   </li>
                 ))}
               </ul>
             )}
-            <form onSubmit={addMember} className="mt-4 grid gap-3 sm:grid-cols-3">
+            <form onSubmit={addMember} className="mt-4 grid gap-3 sm:grid-cols-2">
               <label className="block text-sm">
                 <span className="mb-1.5 block text-[13px] text-[#595959]">Username</span>
                 <input value={memberName} onChange={(e) => setMemberName(e.target.value)} autoComplete="off" className={input} />
+              </label>
+              <label className="block text-sm">
+                <span className="mb-1.5 block text-[13px] text-[#595959]">Recovery email</span>
+                <input
+                  type="email"
+                  value={memberEmail}
+                  onChange={(e) => setMemberEmail(e.target.value)}
+                  autoComplete="off"
+                  className={input}
+                />
               </label>
               <label className="block text-sm">
                 <span className="mb-1.5 block text-[13px] text-[#595959]">Password</span>
@@ -1200,7 +1405,7 @@ export default function HireDesk() {
                   className={input}
                 />
               </label>
-              <fieldset className="sm:col-span-3">
+              <fieldset className="sm:col-span-2">
                 <legend className="mb-1.5 text-[13px] text-[#595959]">What they can see</legend>
                 <div className="flex flex-wrap gap-x-5 gap-y-1.5 text-sm">
                   <label className="flex items-center gap-2">
@@ -1213,21 +1418,108 @@ export default function HireDesk() {
                   </label>
                 </div>
               </fieldset>
-              <div className="sm:col-span-3">
+              <div className="sm:col-span-2">
                 <p className="text-[13px] text-[#595959]">
-                  3 to 40 characters: letters, numbers, dots, underscores, or hyphens. Password at least 8 characters.
+                  Username: 3 to 40 characters (letters, numbers, dots, underscores, or hyphens). Password at least 8
+                  characters. The email is used only for password recovery.
                 </p>
-                {teamError && (
-                  <p className="mt-2 text-sm font-bold text-[#a50e0e]" role="alert">
-                    {teamError}
-                  </p>
-                )}
-                {teamNotice && <p className="mt-2 text-sm font-bold text-[#0d5a2a]">{teamNotice}</p>}
                 <button type="submit" disabled={addingMember} className={btnDark + " mt-3"}>
                   {addingMember ? "Adding…" : "Add team member"}
                 </button>
               </div>
             </form>
+            <form onSubmit={saveMemberEmail} className="mt-8 grid gap-3 border-t border-[#dadce0] pt-6 sm:grid-cols-3">
+              <div className="sm:col-span-3">
+                <h3 className="text-base font-bold">Save recovery email</h3>
+                <p className="mt-1 text-sm text-[#595959]">
+                  Needed before someone can use Forgotten password on the sign-in page.
+                </p>
+              </div>
+              <label className="block text-sm">
+                <span className="mb-1.5 block text-[13px] text-[#595959]">Username</span>
+                <select value={emailName || signedIn} onChange={(e) => setEmailName(e.target.value)} className={input}>
+                  {(team.length ? team : [{ username: signedIn, role: "staff", email: "" }]).map((member) => (
+                    <option key={member.username} value={member.username}>
+                      {member.username}
+                      {member.username === signedIn ? " (you)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block text-sm sm:col-span-2">
+                <span className="mb-1.5 block text-[13px] text-[#595959]">Email</span>
+                <input
+                  type="email"
+                  value={emailValue}
+                  onChange={(e) => setEmailValue(e.target.value)}
+                  autoComplete="off"
+                  className={input}
+                />
+              </label>
+              <div className="sm:col-span-3">
+                <button type="submit" disabled={savingEmail} className={btnDark}>
+                  {savingEmail ? "Saving…" : "Save email"}
+                </button>
+              </div>
+            </form>
+            <form onSubmit={setMemberPasswordForm} className="mt-8 grid gap-3 border-t border-[#dadce0] pt-6 sm:grid-cols-3">
+              <div className="sm:col-span-3">
+                <h3 className="text-base font-bold">Set a new password</h3>
+                <p className="mt-1 text-sm text-[#595959]">
+                  For yourself or another username on the list. Their other signed-in devices will need to sign in again.
+                </p>
+              </div>
+              <label className="block text-sm">
+                <span className="mb-1.5 block text-[13px] text-[#595959]">Username</span>
+                <select
+                  value={resetName || signedIn}
+                  onChange={(e) => setResetName(e.target.value)}
+                  className={input}
+                >
+                  {(team.length ? team : [{ username: signedIn, role: "staff", email: "" }]).map((member) => (
+                    <option key={member.username} value={member.username}>
+                      {member.username}
+                      {member.username === signedIn ? " (you)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block text-sm">
+                <span className="mb-1.5 block text-[13px] text-[#595959]">New password</span>
+                <input
+                  type="password"
+                  value={resetPassword}
+                  onChange={(e) => setResetPassword(e.target.value)}
+                  autoComplete="new-password"
+                  className={input}
+                />
+              </label>
+              <label className="block text-sm">
+                <span className="mb-1.5 block text-[13px] text-[#595959]">New password again</span>
+                <input
+                  type="password"
+                  value={resetPasswordAgain}
+                  onChange={(e) => setResetPasswordAgain(e.target.value)}
+                  autoComplete="new-password"
+                  className={input}
+                />
+              </label>
+              <div className="sm:col-span-3">
+                <button type="submit" disabled={resettingPassword} className={btnDark}>
+                  {resettingPassword ? "Saving…" : "Save new password"}
+                </button>
+              </div>
+            </form>
+            {(teamError || teamNotice) && (
+              <div className="mt-4">
+                {teamError && (
+                  <p className="text-sm font-bold text-[#a50e0e]" role="alert">
+                    {teamError}
+                  </p>
+                )}
+                {teamNotice && <p className="text-sm font-bold text-[#0d5a2a]">{teamNotice}</p>}
+              </div>
+            )}
           </section>
         )}
 
@@ -1392,6 +1684,16 @@ export default function HireDesk() {
                 >
                   {hideIdle ? "Show idle vehicles" : "Hide idle vehicles"}
                 </button>
+                <button
+                  type="button"
+                  data-calendar-zoom={zoomedOut ? "out" : "standard"}
+                  aria-pressed={zoomedOut}
+                  title={zoomedOut ? "Back to the standard size" : "Make the rows smaller to see more vehicles at once"}
+                  onClick={() => setZoomedOut((v) => !v)}
+                  className={pill + (zoomedOut ? " bg-[#171717] text-white" : " bg-white text-[#171717]")}
+                >
+                  {zoomedOut ? "+ Standard size" : "− Zoom out"}
+                </button>
                 <span className="text-[13px] text-[#595959]">
                   {hideIdle && idleCount > 0
                     ? plural(idleCount, "vehicle") + " with nothing booked in this period " + (idleCount === 1 ? "is" : "are") + " hidden."
@@ -1422,17 +1724,18 @@ export default function HireDesk() {
                     ref={calScroll.headerRef}
                     title="Scroll the mouse wheel here, or drag the calendar, to move through the days"
                     className="grid border-b border-[#dadce0] bg-white"
-                    style={{ gridTemplateColumns: "200px minmax(0, 1fr)" }}
+                    style={{ gridTemplateColumns: Z.col + "px minmax(0, 1fr)" }}
                   >
                     <div className="self-end px-2.5 pb-2 text-[13px] font-bold">Vehicle</div>
                     <div className="grid" style={{ gridTemplateColumns: "repeat(" + WIN + ", minmax(0, 1fr))" }}>
                       {calDays.map((day) => (
-                        <div key={day.n} className="pb-2 pt-1.5 text-center leading-tight">
+                        <div key={day.n} className={(zoomedOut ? "pb-1 pt-1.5" : "pb-2 pt-1.5") + " text-center leading-tight"}>
                           <span className="block min-h-[15px] text-xs text-[#70757a]">{day.mon}</span>
                           <span className="block text-xs text-[#70757a]">{day.dow}</span>
                           <strong
                             className={
-                              "mt-0.5 inline-grid h-7 w-7 place-items-center rounded-full text-[13px] " +
+                              "mt-0.5 inline-grid place-items-center rounded-full " +
+                              (zoomedOut ? "h-5 w-5 text-[11px] " : "h-7 w-7 text-[13px] ") +
                               (day.today ? "bg-[#1a73e8] text-white" : "")
                             }
                           >
@@ -1446,18 +1749,27 @@ export default function HireDesk() {
                     <div
                       key={vehicle.id}
                       className="grid border-b border-[#dadce0] bg-white last:border-b-0"
-                      style={{ gridTemplateColumns: "200px minmax(0, 1fr)" }}
+                      style={{ gridTemplateColumns: Z.col + "px minmax(0, 1fr)" }}
                     >
-                      <div className="flex flex-col justify-center border-r border-[#dadce0] px-2.5 py-1.5 text-sm leading-tight">
-                        <strong>{vehicle.make || vehicle.model}</strong>
-                        <span className="text-xs text-[#595959]">{vehicle.plate}</span>
+                      <div
+                        className={
+                          "flex border-r border-[#dadce0] px-2.5 leading-tight " +
+                          (zoomedOut
+                            ? "min-w-0 flex-row items-center gap-x-1.5 overflow-hidden whitespace-nowrap py-0 text-[10px]"
+                            : "flex-col justify-center py-1.5 text-sm")
+                        }
+                      >
+                        <strong className={zoomedOut ? "truncate" : ""}>{vehicle.make || vehicle.model}</strong>
+                        <span className={(zoomedOut ? "flex-none text-[10px]" : "text-xs") + " text-[#595959]"}>{vehicle.plate}</span>
                       </div>
                       <div
-                        className="relative grid py-1.5"
+                        className="relative grid"
                         style={{
                           gridTemplateColumns: "repeat(" + WIN + ", minmax(0, 1fr))",
-                          gridTemplateRows: "30px ".repeat(lanes) + "8px",
-                          rowGap: lanes > 1 ? "12px" : "4px",
+                          paddingTop: Z.top,
+                          paddingBottom: Z.top,
+                          gridTemplateRows: (Z.bar + "px ").repeat(lanes) + Z.buffer + "px",
+                          rowGap: (lanes > 1 ? Z.gapMulti : Z.gapOne) + "px",
                           backgroundImage:
                             "linear-gradient(to right, #eef0f2 1px, transparent 1px)" +
                             (T >= first && T <= lastCol ? ", linear-gradient(rgba(26,115,232,0.08), rgba(26,115,232,0.08))" : ""),
@@ -1469,7 +1781,7 @@ export default function HireDesk() {
                       >
                         {mine.flatMap((booking) => {
                           const { s: start, e: end } = bar[booking.id] || barSpan(booking);
-                          const gap = lanes > 1 ? 12 : 4;
+                          const gap = lanes > 1 ? Z.gapMulti : Z.gapOne;
                           const fullyPaid = balanceOf(booking) === 0 && (booking.status === "confirmed" || booking.amountPaid > 0);
                           const partPaid = !fullyPaid && booking.amountPaid > 0;
                           const insurerOwes = Boolean(booking.insurer) && !(fullyPaid && booking.status === "confirmed");
@@ -1482,18 +1794,27 @@ export default function HireDesk() {
                               <div
                                 key={booking.id + "h"}
                                 className="absolute min-w-0 px-px"
-                                style={{ top: 6 + (lane[booking.id] || 0) * (30 + gap), left: hire.left, width: hire.width }}
+                                style={{ top: Z.top + (lane[booking.id] || 0) * (Z.bar + gap), left: hire.left, width: hire.width }}
                               >
                                 <button
                                   type="button"
-                                  onClick={() => pick(booking.id)}
+                                  data-cal-bar={booking.id}
+                                  aria-haspopup="dialog"
+                                  onClick={(event) => {
+                                    setHover(null);
+                                    const anchor = event.currentTarget;
+                                    setQuick((cur) => (cur && cur.id === booking.id ? null : { id: booking.id, anchor }));
+                                  }}
                                   aria-describedby={hover?.id === booking.id ? "cal-hover" : undefined}
                                   onMouseEnter={(event) => showHover(booking.id, event.currentTarget)}
                                   onMouseLeave={() => setHover(null)}
                                   onFocus={(event) => showHover(booking.id, event.currentTarget)}
                                   onBlur={() => setHover(null)}
-                                  className="block h-[30px] w-full cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap rounded-md border-0 px-2 text-left text-[13px] font-bold leading-[30px]"
+                                  className={"block w-full cursor-pointer overflow-hidden text-ellipsis whitespace-nowrap border-0 text-left font-bold " + (zoomedOut ? "rounded px-1.5" : "rounded-md px-2")}
                                   style={{
+                                    height: Z.bar,
+                                    lineHeight: Z.bar + "px",
+                                    fontSize: Z.font,
                                     background: pal.bg,
                                     color: pal.fg,
                                     boxShadow: selectedId === booking.id ? "0 0 0 2px #1a73e8" : "none",
@@ -1515,8 +1836,8 @@ export default function HireDesk() {
                               <div
                                 key={booking.id + "p"}
                                 title={"Prep before hire for " + booking.customerName + ", " + bufferWhen(num(booking.pickup) - before, before)}
-                                className="absolute h-2 rounded border-x-2 border-white"
-                                style={{ top: 6 + lanes * (30 + gap), left: prep.left, width: prep.width, background: BUFFER }}
+                                className="absolute rounded border-x-2 border-white"
+                                style={{ top: Z.top + lanes * (Z.bar + gap), height: Z.buffer, left: prep.left, width: prep.width, background: BUFFER }}
                               />,
                             );
                           }
@@ -1527,8 +1848,8 @@ export default function HireDesk() {
                               <div
                                 key={booking.id + "c"}
                                 title={"Clean and service after " + booking.customerName + ", " + bufferWhen(cleanFrom, after)}
-                                className="absolute h-2 rounded border-x-2 border-white"
-                                style={{ top: 6 + lanes * (30 + gap), left: clean.left, width: clean.width, background: BUFFER }}
+                                className="absolute rounded border-x-2 border-white"
+                                style={{ top: Z.top + lanes * (Z.bar + gap), height: Z.buffer, left: clean.left, width: clean.width, background: BUFFER }}
                               />,
                             );
                           }
@@ -1544,8 +1865,9 @@ export default function HireDesk() {
                             <div
                               key={"handover" + h.lane + "-" + h.at + "-" + h.end}
                               title={h.title + ", " + bufferWhen(h.at, len)}
-                              className="absolute h-1.5 rounded border-x-2 border-white"
-                              style={{ top: 6 + h.lane * 42 - 9, left: box.left, width: box.width, background: BUFFER }}
+                              className="absolute rounded border-x-2 border-white"
+                              // Midway in the gap above its lane (standard size: 6 + lane × 42 − 9, as before).
+                              style={{ top: Z.top + h.lane * (Z.bar + Z.gapMulti) - Z.gapMulti / 2 - Z.handover / 2, height: Z.handover, left: box.left, width: box.width, background: BUFFER }}
                             />
                           );
                         })}
@@ -1836,6 +2158,7 @@ export default function HireDesk() {
                       booking={selected}
                       fleet={fleet}
                       holds={carHolds}
+                      canOverrideWorkshop={canOverrideWorkshop(signedIn)}
                       onSaved={async (text) => {
                         setMessage("");
                         setNotice(text);
@@ -1882,8 +2205,68 @@ export default function HireDesk() {
                 {selected.hasDocuments && <DeskDocuments booking={selected} />}
 
                 <DetailBox title="Payment">
-                  <Row label="Hire">{ksh(selected.hireTotal)}</Row>
+                  <Row label="Hire">
+                    {ksh(selected.hireTotal)}
+                    {selected.daysCharged && (
+                      <span data-detail-days-charged className="ml-1.5 text-[13px] text-[#5f4400]">
+                        ({daysChargedLabel(selected.daysCharged.days, selected.days)}{selected.daysCharged.note ? ": " + selected.daysCharged.note : ""})
+                      </span>
+                    )}
+                  </Row>
                   {selected.insuranceTotal > 0 && <Row label="Collision damage waiver">{ksh(selected.insuranceTotal)}</Row>}
+                  {(selected.status === "pending" || selected.status === "confirmed") && (
+                    <div data-calendar-days-charged>
+                      {/* Change the days charged here too, not only in Past jobs (Homer, 21 Dec 2026). */}
+                      {[
+                        {
+                          bookingId: selected.id,
+                          reference: selected.reference,
+                          days: selected.days,
+                          pickup: selected.pickup,
+                          pickTime: selected.pickTime,
+                          returnOn: selected.returnOn,
+                          retTime: selected.retTime,
+                          status: selected.status,
+                          charge: selected.hireTotal + selected.insuranceTotal,
+                          fullCharge: selected.daysCharged?.full || selected.hireTotal + selected.insuranceTotal,
+                          daysCharged: selected.daysCharged || null,
+                          isExtra: false,
+                          insuranceJob: Boolean(selected.insurer),
+                          label: "",
+                        },
+                        ...(selected.extraVehicles || [])
+                          .filter((x) => x.kind === "extra" || x.charge > 0 || x.daysCharged)
+                          .map((x) => ({
+                            bookingId: x.id,
+                            reference: selected.reference,
+                            days: x.days,
+                            pickup: x.pickup,
+                            pickTime: x.pickTime,
+                            returnOn: x.returnOn,
+                            retTime: x.retTime,
+                            status: selected.status,
+                            charge: x.charge,
+                            fullCharge: x.daysCharged?.full || x.charge,
+                            daysCharged: x.daysCharged || null,
+                            isExtra: false, // already on this booking's invoice
+                            insuranceJob: Boolean(selected.insurer),
+                            label: (x.kind === "extra" ? "Extra car " : "Replacement car ") + x.plate,
+                          })),
+                      ].map((job) => (
+                        <div key={job.bookingId}>
+                          {job.label && <p className="mt-2 text-xs font-bold text-[#595959]">{job.label}</p>}
+                          <DaysCharged
+                            job={job}
+                            canEdit={canSetInvoiceNumbers(signedIn)}
+                            onDone={async (message) => {
+                              setNotice(message);
+                              await loadBookings();
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <Row label="Delivery">
                     {selected.deliveryManual || selected.deliveryFee === null
                       ? "To be set"
@@ -2496,9 +2879,22 @@ export default function HireDesk() {
               <div className="grid gap-2.5 [grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr))]">
                 {vehCards.map(({ vehicle, now, next }) => {
                   const isOpen = Boolean(vehOpen[vehicle.id]);
-                  const status: Chip = now
-                    ? { label: "On hire now", bg: "#e8f0fe", fg: "#174ea6", bd: "#aecbfa" }
-                    : { label: "Free today", bg: "#ceead6", fg: "#0d5a2a", bd: "#81c995" };
+                  const inShop = vehicle.workshop?.inWorkshop ? vehicle.workshop : null;
+                  const status: Chip = inShop
+                    ? { label: "In workshop", bg: "#fff4e5", fg: "#8a4b00", bd: "#f5b971" }
+                    : now
+                      ? { label: "On hire now", bg: "#e8f0fe", fg: "#174ea6", bd: "#aecbfa" }
+                      : { label: "Free today", bg: "#ceead6", fg: "#0d5a2a", bd: "#81c995" };
+                  const shopJobs = (inShop?.jobs || [])
+                    .map((j) => (j.jobNumber || "job") + (j.since ? " since " + short(j.since.slice(0, 10)) : ""))
+                    .join(", ");
+                  // A hire already booked on this car while it is in the workshop: staff must move it.
+                  const clash = inShop && next ? next : null;
+                  const fromWorkshop =
+                    vehicle.workshop?.odometerKm && vehicle.km && vehicle.workshop.odometerKm === vehicle.km
+                      ? "from the workshop (" + (vehicle.workshop.odometerSource || "reading") +
+                        (vehicle.workshop.odometerAt ? ", " + short(vehicle.workshop.odometerAt.slice(0, 10)) : "") + ")"
+                      : "";
                   const [make, ...rest] = (vehicle.make || vehicle.model).split(" ");
                   const back = backFromHire.get(vehicle.id);
                   const backNote = back
@@ -2534,6 +2930,11 @@ export default function HireDesk() {
                               <ChipView chip={{ label: "Back from hire: update record", bg: "#fce8e6", fg: "#a50e0e", bd: "#f1a9a3" }} />
                             </span>
                           )}
+                          {clash && (
+                            <span className="mt-1 block">
+                              <ChipView chip={{ label: "Booked while in workshop: change the car", bg: "#fce8e6", fg: "#a50e0e", bd: "#f1a9a3" }} />
+                            </span>
+                          )}
                         </span>
                         <span className="flex flex-none items-center gap-2">
                           <ChipView chip={status} />
@@ -2559,6 +2960,13 @@ export default function HireDesk() {
                           {back && (
                             <p className="rounded-md border border-[#f1a9a3] bg-[#fce8e6] px-3 py-2 text-[13px] text-[#a50e0e]">{backNote}</p>
                           )}
+                          {inShop && (
+                            <p className="rounded-md border border-[#f5b971] bg-[#fff4e5] px-3 py-2 text-[13px] text-[#8a4b00]">
+                              In the workshop{shopJobs ? " (" + shopJobs + ")" : ""}. It can&apos;t be hired until the workshop releases it
+                              (Homer, James or Joyce can use it anyway with a reason, under Change vehicle).
+                              {clash ? " " + clash.customerName + "'s hire on " + short(clash.pickup) + " is on this car: change the vehicle." : ""}
+                            </p>
+                          )}
                           <Row label="Make">{make}</Row>
                           <Row label="Model">{rest.join(" ")}</Row>
                           <Row label="Number plate">
@@ -2572,7 +2980,10 @@ export default function HireDesk() {
                           <Row label="Year">
                             {vehicle.year ? vehicle.year + " (" + plural(thisYear - vehicle.year, "year") + " old)" : "Not entered"}
                           </Row>
-                          <Row label="Odometer">{vehicle.km ? vehicle.km.toLocaleString("en-US") + " km" : "Not entered"}</Row>
+                          <Row label="Odometer">
+                            {vehicle.km ? vehicle.km.toLocaleString("en-US") + " km" : "Not entered"}
+                            {fromWorkshop ? <span className="text-[#595959]"> · {fromWorkshop}</span> : null}
+                          </Row>
                           <Row label="Daily rate">{vehicle.rate ? ksh(vehicle.rate) : "—"}</Row>
                           <Row label="Collision damage waiver">{vehicle.addon ? ksh(vehicle.addon) + " a day" : "—"}</Row>
                           <Row label="Now">
@@ -2633,6 +3044,7 @@ export default function HireDesk() {
                           <DeskVehicleJobs
                             vehicleId={vehicle.id}
                             plate={vehicle.plate}
+                            canEditDays={canSetInvoiceNumbers(signedIn)}
                             onSaved={async (text, odometerChanged) => {
                               setNotice(text);
                               if (odometerChanged) await loadBookings();
@@ -2770,7 +3182,31 @@ export default function HireDesk() {
         </section>
       </main>
       </div>
-      {hover && <HoverCard hover={hover} booking={bookings.find((b) => b.id === hover.id) || null} fleetById={fleetById} today={today} />}
+      {hover && !quick && <HoverCard hover={hover} booking={bookings.find((b) => b.id === hover.id) || null} fleetById={fleetById} today={today} />}
+      {quick &&
+        (() => {
+          const main = bookings.find((b) => b.id === quick.id || b.extraVehicles?.some((x) => x.id === quick.id));
+          if (!main) return null;
+          return (
+            <DeskQuickActions
+              key={quick.id}
+              booking={main}
+              carId={quick.id}
+              anchor={quick.anchor}
+              canEditDays={canSetInvoiceNumbers(signedIn)}
+              onClose={() => setQuick(null)}
+              onOpenDetails={() => {
+                setQuick(null);
+                pick(quick.id);
+              }}
+              onChanged={async (message) => {
+                setMessage("");
+                setNotice(message);
+                await loadBookings();
+              }}
+            />
+          );
+        })()}
     </div>
     </InvoiceNumberEditing.Provider>
   );

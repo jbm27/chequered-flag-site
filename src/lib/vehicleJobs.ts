@@ -28,6 +28,11 @@ export type VehicleJob = {
   notes: string;
   updatedAt: string; // "" until something is entered
   updatedBy: string;
+  charge: number; // hire and waiver charged for this car (after any change to the days charged)
+  fullCharge: number; // what every day would cost
+  daysCharged: { days: number; note: string; by: string; at: string } | null; // null: every day charged
+  isExtra: boolean; // a replacement or extra car on another booking (its charge is part of that booking's total)
+  insuranceJob: boolean;
 };
 
 export function fuelEighths(level: string) {

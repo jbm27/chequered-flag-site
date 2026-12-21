@@ -727,6 +727,7 @@ export type StaffBooking = {
   overlapApproved?: boolean; // staff approved this booking overlapping another on the same vehicle
   overlapNote?: string;
   overlapBy?: string;
+  daysCharged?: DaysCharged | null; // fewer days charged than the car was out (null: every day)
   insurer?: InsurerDetails | null; // booked by an insurance company (e.g. a backup car); the customer is the driver
   hasAuthorisation?: boolean; // the company's authorisation (letter, email or LPO) is attached
   customerPin?: string; // an ordinary booking's company KRA PIN, printed on the invoice
@@ -758,7 +759,12 @@ export type ExtraVehicle = {
   charge: number;
   note: string;
   kind: "replacement" | "extra"; // a replacement (usually free) or an extra car (charged)
+  daysCharged?: DaysCharged | null;
 };
+
+// Fewer days charged than the car was out (Homer, 21 Dec 2026), for example when an insurance company pays for
+// fewer days. The hire and waiver charges are already reduced; the invoice shows "days of booking.days charged".
+export type DaysCharged = { days: number; note: string; by: string; at: string };
 
 // Insurance company bookings (Homer, 8 Dec 2026). The company pays after the car is taken, usually within a month,
 // so the booking records who at the company authorised it, and the invoice is addressed to the company.

@@ -1,6 +1,7 @@
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
-import { databaseConfigured, httpStatus, listVehicleJobs, publicError, saveVehicleJob, staffFromToken } from "../../../../../../lib/db";
+import { canSetInvoiceNumbers } from "../../../../../../lib/access";
+import { databaseConfigured, httpStatus, listVehicleJobs, publicError, saveVehicleJob, setDaysCharged, staffFromToken } from "../../../../../../lib/db";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -11,6 +12,8 @@ const headers = { "Cache-Control": "no-store, private" };
 // Past jobs on a vehicle (Vehicle records on the desk). Needs a desk session.
 //   GET  ?id=<vehicle id>   every hire the vehicle has been out on, newest first, with its fuel/mileage log
 //   POST { bookingId, vehicleId, fuelOut, fuelIn, kmOut, kmIn, notes }   enter or correct a job's log
+//   POST { action: "daysCharged", bookingId, days, note }   fewer days charged than the car was out (changes the
+//        charge and the invoice, so only those who can change invoice numbers: Homer, James and Joyce)
 export async function GET(request: Request) {
   if (!databaseConfigured()) return NextResponse.json({ error: "Bookings are not connected yet." }, { status: 503 });
   try {
@@ -34,6 +37,12 @@ export async function POST(request: Request) {
   try {
     const staff = await staffFromToken(cookies().get(COOKIE)?.value);
     if (!staff) return NextResponse.json({ error: "Sign in to the hire desk." }, { status: 401 });
+    if (body.action === "daysCharged") {
+      if (!canSetInvoiceNumbers(staff.username)) {
+        return NextResponse.json({ error: "Only Homer, James and Joyce can change the days charged." }, { status: 403 });
+      }
+      return NextResponse.json(await setDaysCharged(body, staff.username), { headers });
+    }
     return NextResponse.json(await saveVehicleJob(body, staff.username), { headers });
   } catch (error) {
     return NextResponse.json({ error: publicError(error) }, { status: httpStatus(error) });

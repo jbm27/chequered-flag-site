@@ -59,7 +59,7 @@ const dayShort = (iso: string) =>
 
 // Move a job's dates from the job card (Homer, 21 Dec 2026). The car stays the same; a clash with another booking on
 // it is flagged as soon as the dates are entered, and moving onto it anyway needs a reason (an approved overlap).
-function MoveDates({ job, onCancel, onDone }: { job: DaysChargedJob; onCancel: () => void; onDone: (message: string) => void }) {
+export function MoveDates({ job, onCancel, onDone }: { job: DaysChargedJob; onCancel: () => void; onDone: (message: string) => void }) {
   const [when, setWhen] = useState({ pickup: job.pickup, pickTime: job.pickTime, returnOn: job.returnOn, retTime: job.retTime });
   const [checked, setChecked] = useState<MoveCheck | null>(null);
   const [problem, setProblem] = useState("");
@@ -206,10 +206,10 @@ function MoveDates({ job, onCancel, onDone }: { job: DaysChargedJob; onCancel: (
 
 // Also shown on a booking selected on the booking calendar (Homer, 21 Dec 2026).
 export type DaysChargedJob = Pick<VehicleJob, "bookingId" | "reference" | "days" | "status" | "pickup" | "pickTime" | "returnOn" | "retTime" | "charge" | "fullCharge" | "daysCharged" | "isExtra" | "insuranceJob">;
-export function DaysCharged({ job, canEdit, onDone }: { job: DaysChargedJob; canEdit: boolean; onDone: (message: string) => void }) {
+export function DaysCharged({ job, canEdit, onDone, startEditing = false }: { job: DaysChargedJob; canEdit: boolean; onDone: (message: string) => void; startEditing?: boolean }) {
   const out = Math.max(1, job.days);
   const now = job.daysCharged?.days || out;
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState(startEditing);
   const [days, setDays] = useState(String(now));
   const [note, setNote] = useState(job.daysCharged?.note || "");
   const [error, setError] = useState("");

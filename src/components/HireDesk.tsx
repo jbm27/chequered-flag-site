@@ -9,6 +9,7 @@ import DeskContract from "./DeskContract";
 import DeskVehicleEdit from "./DeskVehicleEdit";
 import DeskFleetManage, { RemoveVehicle } from "./DeskFleetManage";
 import DeskVehicleJobs, { DaysCharged } from "./DeskVehicleJobs";
+import DeskQuickActions from "./DeskQuickActions";
 import DeskMatchPayment from "./DeskMatchPayment";
 import DeskBell from "./DeskBell";
 import DeskCalendarLink from "./DeskCalendarLink";
@@ -277,6 +278,8 @@ export default function HireDesk() {
   });
   const [selectedId, setSelectedId] = useState("");
   const [detailOpen, setDetailOpen] = useState(true);
+  // Quick buttons: the calendar bar that was clicked (Homer, 21 Dec 2026).
+  const [quick, setQuick] = useState<{ id: string; anchor: HTMLElement } | null>(null);
   const [offset, setOffset] = useState(0);
   const [availOffset, setAvailOffset] = useState(0);
   // Drag, or use the mouse wheel over the dates, to move through the calendars (useCalendarScroll).
@@ -1511,7 +1514,13 @@ export default function HireDesk() {
                               >
                                 <button
                                   type="button"
-                                  onClick={() => pick(booking.id)}
+                                  data-cal-bar={booking.id}
+                                  aria-haspopup="dialog"
+                                  onClick={(event) => {
+                                    setHover(null);
+                                    const anchor = event.currentTarget;
+                                    setQuick((cur) => (cur && cur.id === booking.id ? null : { id: booking.id, anchor }));
+                                  }}
                                   aria-describedby={hover?.id === booking.id ? "cal-hover" : undefined}
                                   onMouseEnter={(event) => showHover(booking.id, event.currentTarget)}
                                   onMouseLeave={() => setHover(null)}
@@ -2860,7 +2869,31 @@ export default function HireDesk() {
         </section>
       </main>
       </div>
-      {hover && <HoverCard hover={hover} booking={bookings.find((b) => b.id === hover.id) || null} fleetById={fleetById} today={today} />}
+      {hover && !quick && <HoverCard hover={hover} booking={bookings.find((b) => b.id === hover.id) || null} fleetById={fleetById} today={today} />}
+      {quick &&
+        (() => {
+          const main = bookings.find((b) => b.id === quick.id || b.extraVehicles?.some((x) => x.id === quick.id));
+          if (!main) return null;
+          return (
+            <DeskQuickActions
+              key={quick.id}
+              booking={main}
+              carId={quick.id}
+              anchor={quick.anchor}
+              canEditDays={canSetInvoiceNumbers(signedIn)}
+              onClose={() => setQuick(null)}
+              onOpenDetails={() => {
+                setQuick(null);
+                pick(quick.id);
+              }}
+              onChanged={async (message) => {
+                setMessage("");
+                setNotice(message);
+                await loadBookings();
+              }}
+            />
+          );
+        })()}
     </div>
     </InvoiceNumberEditing.Provider>
   );
